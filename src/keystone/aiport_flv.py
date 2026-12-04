@@ -11,12 +11,15 @@ import re
 import ssl
 import struct
 import time
+from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from fractions import Fraction
+from itertools import islice
 from typing import BinaryIO
 from urllib.parse import parse_qs, urlsplit
 
-from .aiport_camera_clock import CameraClock
+from .aiport_camera_clock import MAX_PENDING_FRAMES, CameraClock
 from .control import join_cancelled_task
 from .tls import cert_fingerprint_sha256, normalize_fingerprint
 
@@ -299,6 +302,20 @@ def normalize_avc_sequence_header(data: bytes) -> bytes:
     )
 
 
+def _avc_nal_units(data: bytes, pos: int, end: int, length_size: int) -> Iterator[tuple[int, int, int]]:
+    """Yield the start, end and type of each length-prefixed NAL unit."""
+    if end > len(data):
+        raise ValueError("Truncated AVC NALU payload")
+    while pos < end:
+        header = pos + length_size
+        size = int.from_bytes(data[pos:header], "big")
+        next_pos = header + size
+        if not size or next_pos > end:
+            raise ValueError("Invalid AVC NAL unit length")
+        yield pos, next_pos, data[header] & 0x1F
+        pos = next_pos
+
+
 def strip_avc_aux_nalus(data: bytes, *, nal_length_size: int = 4) -> bytes | None:
     """Remove SEI and AUD from an FLV AVC NALU payload for Protect live view.
 
@@ -314,28 +331,23 @@ def strip_avc_aux_nalus(data: bytes, *, nal_length_size: int = 4) -> bytes | Non
     ):
         return data
 
-    pos = keep_from = 5
+    keep_from = 5
     kept: list[bytes] | None = None
-    while pos < len(data):
-        nal_start = pos + nal_length_size
-        if nal_start > len(data):
-            return data
-        nal_len = int.from_bytes(data[pos:nal_start], "big")
-        nal_end = nal_start + nal_len
-        if not nal_len or nal_end > len(data):
-            return data
-        if data[nal_start] & 0x1F in _STRIPPED_AVC_NAL_TYPES:
-            if kept is None:
-                kept = []
-            if keep_from < pos:
-                kept.append(data[keep_from:pos])
-            keep_from = nal_end
-        pos = nal_end
+    try:
+        for pos, nal_end, kind in _avc_nal_units(data, 5, len(data), nal_length_size):
+            if kind in _STRIPPED_AVC_NAL_TYPES:
+                if kept is None:
+                    kept = []
+                if keep_from < pos:
+                    kept.append(data[keep_from:pos])
+                keep_from = nal_end
+    except ValueError:
+        return data
 
     if kept is None:
         return data
-    if keep_from < pos:
-        kept.append(data[keep_from:pos])
+    if keep_from < len(data):
+        kept.append(data[keep_from:])
     return data[:5] + b"".join(kept) if kept else None
 
 
@@ -368,6 +380,219 @@ DEFAULT_AUDIO_HEADER_TIMEOUT = 15.0  # Tolerates slow Scrypted/WebRTC cold-boot 
 DEFAULT_VIDEO_HEADER_TIMEOUT = 15.0
 DEFAULT_AUDIO_RETRY_COOLDOWN = 60.0  # Retry audio on reconnect after a transient startup timeout
 DEFAULT_AUDIO_RETRY_MAX_COOLDOWN = 300.0
+
+
+@dataclass(frozen=True, slots=True)
+class VideoPacket:
+    number: int
+    mono_ms: int
+    stream_ms: int
+    wire: bytes  # shares the recording relay's extended FLV tag
+    has_picture: bool
+
+    @property
+    def composition_ms(self) -> int:
+        return int.from_bytes(self.wire[13:16], "big", signed=True)
+
+
+def _avc_packet_content(config: bytes, wire: bytes) -> tuple[bool, bool]:
+    """Return whether the tag carries a picture or standalone parameter sets."""
+    known_layout = len(config) >= 10 and config[5] == 1
+    length_size = (config[9] & 3) + 1 if known_layout else 4
+    payload_end = _FLV_TAG_HEADER.size + int.from_bytes(wire[1:4], "big")
+    parameters = False
+    try:
+        for _, _, kind in _avc_nal_units(wire, _FLV_TAG_HEADER.size + 5, payload_end, length_size):
+            if 1 <= kind <= 5 or 19 <= kind <= 21:
+                return True, False
+            if kind in (7, 8, 13, 15, 16):  # SPS, PPS and their extensions.
+                parameters = True
+    except ValueError:
+        return not known_layout, False  # Preserve opaque input when its NAL layout is unknown.
+    return False, parameters
+
+
+class MotionVideoBuffer:
+    """Keep recent complete AVC groups for analysis, without blocking recording."""
+
+    def __init__(self) -> None:
+        self._packets: deque[VideoPacket] = deque()
+        self._keys: deque[VideoPacket] = deque()
+        self._bytes = self._number = 0
+        self._config = b""
+        self._arrived = asyncio.Event()
+        self.motion_changed = asyncio.Event()
+        self.epoch = object()
+        self.reset_mono_ms: int | None = None
+        self.enabled = False
+
+    def reset(self, mono_ms: int | None = None) -> None:
+        self.reset_mono_ms = mono_ms if mono_ms is not None else (
+            self._packets[-1].mono_ms if self._packets else int(time.monotonic() * 1000)
+        )
+        self._packets.clear()
+        self._keys.clear()
+        self._bytes = 0
+        self._config = b""
+        self.epoch = object()
+        self._arrived.set()
+        self.motion_changed.set()
+
+    def append(self, config: bytes, wire: bytes, keyframe: bool, stream_ms: int, mono_ms: int) -> None:
+        if self._packets:
+            last = self._packets[-1]
+            if config != self._config or abs((stream_ms - last.stream_ms) - (mono_ms - last.mono_ms)) > 5000:
+                # Never feed an fps filter across a recording clock jump or codec change.
+                self.reset(mono_ms)
+        has_picture, parameters = _avc_packet_content(config, wire)
+        keyframe = keyframe and has_picture
+        if not (keyframe or self._keys or parameters):
+            return
+        self._config = config
+        packet = VideoPacket(self._number, mono_ms, stream_ms, wire, has_picture)
+        self._number += 1
+        self._packets.append(packet)
+        self._bytes += len(wire)
+        if keyframe:
+            self._keys.append(packet)
+        # Retain the keyframe preceding the last four seconds, subject to a hard byte limit.
+        while self._bytes > MAX_GOP_CACHE_BYTES or (len(self._keys) > 1 and self._keys[1].mono_ms <= mono_ms - 4000):
+            if self._keys:
+                self._keys.popleft()
+            next_key = self._keys[0].number if self._keys else self._number
+            while self._packets and self._packets[0].number < next_key:
+                self._bytes -= len(self._packets.popleft().wire)
+        self._arrived.set()
+
+    def keyframe(self, mono_ms: int) -> VideoPacket | None:
+        return next((p for p in reversed(self._keys) if p.mono_ms <= mono_ms),
+                    self._keys[0] if self._keys else None)
+
+    def stream_time(self, mono_ms: int) -> int:
+        if not self._keys:
+            return 0  # The first timestamp on the new recording is still unknown.
+        last = self._packets[-1]
+        return max(0, last.stream_ms + mono_ms - last.mono_ms)
+
+    def replay(self, mono_ms: int, detect_fps: float) -> MotionVideoReplay | None:
+        first = self.keyframe(mono_ms)
+        return MotionVideoReplay(self, first, detect_fps) if first is not None else None
+
+
+@dataclass(slots=True)
+class _ReplaySample:
+    pts_ms: int
+    first_arrival_ms: int
+    last_arrival_ms: int
+
+
+def _fps_time_base(fps: float) -> Fraction:
+    """Duration of one sample in ms, matching the fps filter's av_d2q(fps, INT_MAX)."""
+    rate = Fraction(fps)
+    limit = (1 << 31) - 1
+    max_den = min(limit, max(1, limit // rate))
+    nearest = rate.limit_denominator(max_den)
+    if max_den < limit:
+        # Beyond max_den the nearest eligible fraction has the largest numerator.
+        endpoint = Fraction(limit, max_den + 1)
+        if abs(endpoint - rate) < abs(nearest - rate):
+            nearest = endpoint
+    return 1000 / nearest
+
+
+class MotionVideoReplay:
+    """One decoder's read position and input health within a recording generation."""
+
+    def __init__(self, video: MotionVideoBuffer, first: VideoPacket, detect_fps: float) -> None:
+        self._video = video
+        self.first = first
+        # Feed any in-band SPS/PPS preceding the first IDR. Only the IDR sets the picture clock.
+        self._start_number = video._packets[0].number if video._keys and first is video._keys[0] else first.number
+        self.epoch = video.epoch
+        self._next_number_at_open = video._number
+        self._next_timing_number = first.number
+        self._opened_ms = int(time.monotonic() * 1000)
+        self._sample_ms = _fps_time_base(detect_fps)
+        self._origin_pts_ms = first.stream_ms + first.composition_ms
+        self._samples: dict[int, _ReplaySample] = {}
+        self._selected = _ReplaySample(self._origin_pts_ms, first.mono_ms, first.mono_ms)
+        self.overflowed = False
+
+    def _note_packet(self, packet: VideoPacket) -> None:
+        self._next_timing_number = packet.number + 1
+        if not packet.has_picture:
+            return
+        # Replay feeds setpts=PTS-STARTPTS,fps. FFmpeg rounds each picture's PTS to a
+        # sample index and keeps the last picture in presentation order for that index.
+        pts = packet.stream_ms + packet.composition_ms
+        ticks = (pts - self._origin_pts_ms) * self._sample_ms.denominator
+        unit = self._sample_ms.numerator
+        index = (abs(ticks) + unit // 2) // unit  # AV_ROUND_NEAR_INF rounds ties away from zero.
+        if ticks < 0:
+            index = -index
+        if (sample := self._samples.get(index)) is not None:
+            sample.pts_ms = max(sample.pts_ms, pts)  # B-pictures arrive in decode order.
+            sample.last_arrival_ms = packet.mono_ms
+        else:
+            self._samples[index] = _ReplaySample(pts, packet.mono_ms, packet.mono_ms)
+
+    def frame_timing(self, index: int, read_mono_ms: int) -> tuple[int, int]:
+        """Return the sampled picture's FLV PTS and time spent waiting for analysis."""
+        # A following packet in the recording already establishes when a gap ended,
+        # even if the decoder's feeder has not drained that far yet.
+        packets = self._video._packets
+        if self._next_timing_number < self._video._number and packets and not any(i > index for i in self._samples):
+            start = self._next_timing_number - packets[0].number
+            if 0 <= start < len(packets):
+                for packet in islice(packets, start, None):
+                    if len(self._samples) >= MAX_PENDING_FRAMES:
+                        break
+                    self._note_packet(packet)
+        ready_ms = self._opened_ms
+        for i in sorted(self._samples):
+            if i > index:
+                # The next occupied slot makes this sample available, including repeats across gaps.
+                ready_ms = max(ready_ms, self._samples[i].first_arrival_ms)
+                break
+            self._selected = self._samples.pop(i)
+        self._video._arrived.set()
+        ready_ms = max(ready_ms, self._selected.last_arrival_ms)
+        return self._selected.pts_ms, max(0, read_mono_ms - ready_ms)
+
+    @property
+    def live(self) -> bool:
+        return self._video.epoch is self.epoch and self._video._number > self._next_number_at_open
+
+    @property
+    def source_ended(self) -> bool:
+        return self.overflowed or self._video.epoch is not self.epoch
+
+    async def feed(self, writer: asyncio.StreamWriter) -> None:
+        """A slow/detached decoder ends at a gap; it never holds up a recording sink."""
+        video, number = self._video, self._start_number
+        try:
+            if video.epoch is not self.epoch:
+                return
+            writer.write(_local_header(_FLV_VIDEO) + build_flv_tag(_FLV_VIDEO, video._config, 0, extended=False))
+            while video.epoch is self.epoch:
+                if number < video._number and (not video._packets or number < video._packets[0].number):
+                    self.overflowed = True
+                    break
+                timing_full = number == self._next_timing_number and len(self._samples) >= MAX_PENDING_FRAMES
+                if number == video._number or timing_full:
+                    video._arrived.clear()
+                    await video._arrived.wait()
+                    continue
+                packet = video._packets[number - video._packets[0].number]
+                if number == self._next_timing_number:
+                    self._note_packet(packet)
+                writer.write(memoryview(packet.wire)[:-_EXTENDED_TRAILER.size])
+                await writer.drain()
+                number += 1
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            writer.close()
 
 
 def _rewrite_metadata_stream_name(data: bytes, stream_name: str) -> bytes:
@@ -626,6 +851,7 @@ class FlvStreamRelay:
         self.bytes_sent = 0
         self.restarts = 0
         self.last_error: str | None = None
+        self.motion_video: MotionVideoBuffer | None = None
 
     def _refresh_primary_attrs(self) -> None:
         sink = self._sinks.get("video1") or next(iter(self._sinks.values()), None)
@@ -1499,6 +1725,9 @@ class FlvStreamRelay:
                 )
                 std_wire = tag_hdr + body_and_prev
                 raw_wire = std_wire + build_extended_trailer(ts_ms)
+                if (self.motion_video is not None and self.motion_video.enabled and self._avc_sequence
+                        and tag_type == _FLV_VIDEO and data[1:2] == b"\x01"):
+                    self.motion_video.append(self._avc_sequence, raw_wire, is_keyframe, ts_ms, int(now_mono * 1000))
                 wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
 
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
@@ -1573,6 +1802,8 @@ class FlvStreamRelay:
 
                 self.running = any_active and bool(self._sinks)
         finally:
+            if self.motion_video is not None:
+                self.motion_video.reset(int(time.monotonic() * 1000))
             await terminate_process(proc)
             self._proc = None
             if self._stopped:

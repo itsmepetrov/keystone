@@ -11,7 +11,7 @@ from pathlib import Path
 from aiohttp import web
 
 from keystone.aiport import AiPortService, PairedCameraState
-from keystone.aiport_flv import FlvStreamRelay, build_flv_tag
+from keystone.aiport_flv import FlvStreamRelay, MotionVideoBuffer, VaapiTranscode, build_flv_tag
 from keystone.config import Config
 from keystone.onvif_substream import (
     _MAX_SOAP_RESPONSE_BYTES,
@@ -636,6 +636,46 @@ async def test_aiport_routes_video2_video3_after_probe_and_falls_back_on_runtime
         assert svc.status()["pairedCameras"][0]["bytesSent"] == 1250
     finally:
         await svc._stop_camera_pipelines(svc._cameras["CAM_SUB"])
+
+
+async def test_recreated_recording_relay_owns_motion_buffer_across_substream_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(FlvStreamRelay, "start", lambda self: None)
+    monkeypatch.setattr("keystone.aiport.probe_vaapi_device", lambda device: True)
+    cfg = Config(state_dir=tmp_path)
+    cfg.aiport.enabled = True
+    cfg.aiport.camera_motion_events = "auto"
+    cfg.acceleration.ffmpeg_hwaccel = "none"
+    cfg.acceleration.ffmpeg_transcode = "vaapi"
+    cfg.acceleration.ffmpeg_transcode_rc_mode = "cqp"
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    video = MotionVideoBuffer()
+    video.enabled = True
+    cam = PairedCameraState(
+        device_id="00005E005301", stream_url="rtsp://192.0.2.10/main",
+        camera_motion_selected=True, motion_video=video,
+        substream_url="rtsp://192.0.2.10/sub", substream_ready=True,
+    )
+    svc._cameras[cam.device_id] = cam
+    sink = {"avSerializer": {"destinations": ["tcp://127.0.0.1:7550"]}}
+    await svc._dispatch_rpc("ChangeVideoSettings", {"deviceID": cam.device_id, "video": {"video2": sink, "video3": sink}})
+    sub = cam.substream_relay
+    assert cam.relay is None and sub is not None
+    assert set(sub.active_channels) == {"video2", "video3"}
+    assert sub.motion_video is None and sub._vaapi_transcode is None
+
+    await svc._dispatch_rpc("ChangeVideoSettings", {"deviceID": cam.device_id, "video": {"video1": sink}})
+    main = cam.relay
+    assert main is not None and main.active_channels == ["video1"]
+    assert main.motion_video is video
+    assert main._vaapi_transcode == VaapiTranscode(
+        device=cfg.acceleration.ffmpeg_device, hardware_decode=False, cqp=cfg.acceleration.ffmpeg_transcode_qp,
+    )
+    epoch = video.epoch
+    await svc._fallback_substream_to_main(cam, sub)
+    assert cam.relay is main and cam.substream_relay is None
+    assert set(main.active_channels) == {"video1", "video2", "video3"}
+    assert main.motion_video is video and video.epoch is epoch
 
 
 async def test_aiport_keeps_main_relay_when_substream_probe_fails(tmp_path: Path, monkeypatch):

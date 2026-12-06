@@ -24,12 +24,14 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 from aiohttp import web
+from PIL import Image
 from yarl import URL
 
 from .acceleration import explicit_decode_warning
@@ -84,12 +86,13 @@ from .auth import (
 from .config import PROTECT_API_PORT, CameraContextConfig, Config, normalize_camera_id
 from .control import DeviceStateStore, join_cancelled_task
 from .embedder import Embedder
-from .face import DetectedFace, FaceRecognizer
+from .face import DetectedFace, FaceDetection, FaceRecognizer, iou_xyxy
 from .history import HistoryStore
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_video_decode
 from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
+from .native_face import PERSON_LINK_MIN_CONTAINMENT, face_containment
 from .onvif_discovery import discover_events
 from .onvif_events import MAX_NOTIFICATION_AGE_MS, listen_motion
 from .onvif_substream import discover_onvif_substream
@@ -398,6 +401,66 @@ def person_face_regions(
         if region[2] - region[0] > 0.01 and region[3] - region[1] > 0.01:
             regions.append(region)
     return regions
+
+
+def _retry_source_face(
+    recognizer: FaceRecognizer,
+    snapshot: bytes,
+    candidates: list[FaceDetection],
+    faces: list[DetectedFace],
+    people: list[Detection],
+    eligible: set[int],
+) -> DetectedFace | None:
+    """Recheck at most one person's head on the higher-resolution JPEG of this frame."""
+    def owners(det: FaceDetection) -> set[int]:
+        # A stationary or excluded person can disappear from the tracker's attachment candidates.
+        # A retry shared with that person could otherwise attach to their neighbour.
+        box = det.box_1000()
+        return {
+            i for i, person in enumerate(people)
+            if face_containment(box, person.box_1000) >= PERSON_LINK_MIN_CONTAINMENT
+        }
+
+    unresolved = eligible - {i for face in faces for i in owners(face.detection)}
+    if not unresolved:
+        return None
+    w, h = candidates[0].image_size
+    with Image.open(BytesIO(snapshot)) as source:
+        width, height = source.size
+        if width <= w or height <= h or abs(height * w / width - h) > 2:
+            return None
+        for candidate in sorted(candidates, key=lambda d: d.score, reverse=True):
+            owner_ids = owners(candidate)
+            if len(owner_ids) != 1 or owner_ids.isdisjoint(unresolved):
+                continue
+            x1, y1, x2, y2 = candidate.bbox_norm()
+            short_side = min(
+                math.ceil(x2 * width) - math.floor(x1 * width),
+                math.ceil(y2 * height) - math.floor(y1 * height),
+            )
+            if short_side < recognizer.config.min_face_px:
+                continue
+            (person,) = owner_ids
+            head = person_face_regions([people[person]])
+            if not head:
+                continue
+            image = source.convert("RGB")
+            detections = recognizer.analyzer.detect(image, regions=head, full_frame=False)
+            matches = [
+                det for det in detections
+                if iou_xyxy(det.bbox_norm(), candidate.bbox_norm()) >= 0.30
+                and owners(det) == owner_ids
+                and all(iou_xyxy(det.bbox_norm(), f.detection.bbox_norm()) < 0.4 for f in faces)
+            ]
+            recognizer.analyzer.embed_detections(image, matches, quality_only=True)
+            best = max(
+                (det for det in matches if det.quality_ok and det.embedding is not None),
+                key=lambda det: det.score, default=None,
+            )
+            if best is not None:
+                return DetectedFace(best, snapshot, match=recognizer.gallery.match(best))
+            break
+    return None
 
 
 # Audio pipeline reads 8 Silero frames (256 ms of 16 kHz s16le mono) per batch.
@@ -3536,16 +3599,18 @@ class AiPortService:
             cam.relay = None
 
     async def _maybe_scan_faces(
-        self, cam: PairedCameraState, dets: list[Any], frame: bytes, now_mono: float
+        self, cam: PairedCameraState, dets: list[Detection], frame: bytes, now_mono: float,
+        *, snapshot_frame: bytes | None = None,
     ) -> list[DetectedFace] | None:
         """Throttled native face extraction while a person is visible (shared FaceRecognizer)."""
         recognizer = self.face_recognizer
+        tracker = cam.tracker
         if (
             recognizer is None
             or not self.native_faces_enabled
             or not recognizer.ready
             or "face" not in cam.enabled_types
-            or cam.tracker is None
+            or tracker is None
         ):
             return None
         regions = person_face_regions(dets)
@@ -3553,14 +3618,34 @@ class AiPortService:
             return None
         if now_mono - cam.last_face_scan < FACE_SCAN_INTERVAL_S:
             return None
-        if not cam.tracker.needs_face_scan():
+        if not tracker.needs_face_scan():
             return None  # every visible person already has a sharp frontal face this event
         cam.last_face_scan = now_mono
+        candidates = []
         try:
-            faces = await asyncio.to_thread(recognizer.detect_faces_in_frame, frame, regions)
+            if snapshot_frame is None or snapshot_frame is frame:
+                faces = await asyncio.to_thread(recognizer.detect_faces_in_frame, frame, regions)
+            else:
+                proposals, faces = await asyncio.to_thread(recognizer.scan_frame, frame, regions)
+                candidates = [
+                    det for det in proposals
+                    if det.reject_reason and set(det.reject_reason.split(",")) <= {"small", "blurry"}
+                ]
         except Exception as exc:
             LOG.debug("AI Port face scan failed for %s: %s", cam.device_id, exc)
             return None
+        if candidates and snapshot_frame is not None:
+            people = [d for d in dets if d.object_type == "person"]
+            eligible = {i for i, person in enumerate(people) if tracker.tracks_detection(person)}
+            try:
+                extra = await asyncio.to_thread(
+                    _retry_source_face, recognizer, snapshot_frame, candidates, faces, people, eligible
+                )
+                if extra is not None:
+                    faces.append(extra)
+                    LOG.info("AI Port recovered a face from the paired snapshot on %s", cam.device_id)
+            except Exception as exc:
+                LOG.debug("AI Port source face scan failed for %s: %s", cam.device_id, exc)
         if faces:
             cam.faces_detected += len(faces)
             self.total_faces += len(faces)
@@ -4170,7 +4255,6 @@ class AiPortService:
                             if should_infer:
                                 last_forced_infer = now_mono
                                 dets = await self._detect_objects(cam, frame, now_mono, animal_decisions)
-                                faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
                                 pkg_dets = await self._maybe_scan_packages(
                                     cam,
                                     dets,
@@ -4199,6 +4283,9 @@ class AiPortService:
                                 # Tracks keep their best frame for snapshots; crop those from more pixels.
                                 if snapshot_frames is not None and all_dets:
                                     snapshot_frame = await snapshot_frames.frame(frames_this_run) or frame
+                                faces = await self._maybe_scan_faces(
+                                    cam, dets, frame, now_mono, snapshot_frame=snapshot_frame
+                                )
                             events = cam.tracker.update(
                                 all_dets,
                                 snapshot_frame,

@@ -15,7 +15,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from PIL import Image
 
-from keystone.aiport import AiPortService, PairedCameraState
+from keystone.aiport import AiPortService, PairedCameraState, person_face_regions
 from keystone.aiport_detector import Detection, SmartDetectTracker, SnapshotRingBuffer
 from keystone.config import Config, FacesConfig, load_config
 from keystone.control import ControlService, DeviceStateStore
@@ -558,6 +558,94 @@ def test_aiport_publishes_moved_face_with_unchanged_person_box():
     assert face["trackerID"] == enter["descriptors"][1]["trackerID"]
     assert face["coord"] == list(moved.box_1000())
     assert tracker.update([person], frame, wall_ms=1333, stream_ms=333) == []
+
+
+@pytest.mark.parametrize(
+    ("source_size", "source_box", "source_calls", "face_count"),
+    [
+        ((768, 576), (180, 120, 221, 161), 1, 2),
+        ((768, 576), (180, 120, 219, 159), 1, 1),  # native box still too small
+        ((768, 576), (260, 120, 302, 162), 1, 1),  # different face in the same head region
+        ((640, 480), None, 0, 1),
+        ((672, 504), None, 0, 1),  # even the enclosing source pixels cannot reach 40
+        ((768, 400), None, 0, 1),  # different field of view
+        (None, None, 0, 1),  # unreadable optional snapshot
+    ],
+)
+async def test_aiport_retries_a_borderline_face_on_its_paired_snapshot(
+    tmp_path, monkeypatch, source_size, source_box, source_calls, face_count
+):
+    rec, analyzer = _recognizer(tmp_path)
+    await rec.prepare()
+    svc = _aiport(tmp_path, recognizer=rec)
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://x", enabled_types={"person", "face"})
+    cam.tracker = SmartDetectTracker(cam.device_id, svc.snapshots)
+    frame = _jpeg()
+    snapshot = _jpeg(*source_size) if source_size else b"broken JPEG"
+    left = Detection("person", 0.9, (100, 100, 350, 800), (0.1, 0.1, 0.45, 0.9))
+    right = Detection("person", 0.9, (550, 100, 350, 800), (0.55, 0.1, 0.9, 0.9))
+    retried = []
+
+    def detect(image, *, regions, full_frame):
+        if full_frame:
+            return [
+                FaceDetection((400, 100, 450, 150), 0.94, ARCFACE_TEMPLATE, image.size),
+                FaceDetection((405, 102, 438, 135), 0.97, ARCFACE_TEMPLATE, image.size),
+                FaceDetection((150.25, 100, 183.19, 132.94), 0.88, ARCFACE_TEMPLATE, image.size),
+            ]
+        retried.append((image.size, regions))
+        assert source_box is not None
+        return [FaceDetection(source_box, 0.89, ARCFACE_TEMPLATE, image.size)]
+
+    monkeypatch.setattr(analyzer, "detect", detect)
+    faces = await svc._maybe_scan_faces(cam, [left, right], frame, 100, snapshot_frame=snapshot)
+    assert retried == [(source_size, person_face_regions([left]))] * source_calls
+    assert len(faces) == face_count and faces[0].image is frame
+    if face_count == 2:
+        assert faces[1].image is snapshot
+        cam.tracker.update([left, right], snapshot, wall_ms=1000, stream_ms=0, faces=faces)
+        (leave,) = cam.tracker.update([], b"", wall_ms=6000, stream_ms=5000)
+        attrs = leave["trackerIDAttrMap"]
+        owners = set()
+        for snap in leave["smartDetectSnapshots"]:
+            if snap["smartDetectSnapshotType"] == "face":
+                face_id = snap["trackerID"]
+                entry = attrs[str(face_id)]
+                owners.add(entry["linkedPersonTrackerID"])
+                assert attrs[str(entry["linkedPersonTrackerID"])]["associatedFaceTrackerID"] == face_id
+                _assert_face_embed(entry["faceEmbed"])
+                assert snap["clockBestWall"] == 1000 and svc.snapshots.get(snap["smartDetectSnapshot"])
+        assert len(owners) == 2
+
+
+@pytest.mark.parametrize(("active_left", "retry_calls"), [(0.24, 0), (0.2625, 1)])
+async def test_source_retry_cannot_attach_a_stationary_persons_face_to_a_neighbour(
+    tmp_path, monkeypatch, active_left, retry_calls
+):
+    rec, analyzer = _recognizer(tmp_path)
+    await rec.prepare()
+    svc = _aiport(tmp_path, recognizer=rec)
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://x", enabled_types={"person", "face"})
+    cam.tracker = SmartDetectTracker(cam.device_id, svc.snapshots)
+    stationary = Detection("person", 0.95, (90, 100, 500, 700), (0.09, 0.1, 0.59, 0.8))
+    moving = Detection("person", 0.95, (round(active_left * 1000), 100, 500, 700),
+                       (active_left, 0.1, active_left + 0.5, 0.8))
+    cam.tracker.seed_baseline([stationary], wall_ms=1000)
+    calls = []
+
+    def detect(image, *, regions, full_frame):
+        calls.append(full_frame)
+        box = (144, 100, 176.94, 132.94) if full_frame else (182, 120, 224, 162)
+        return [FaceDetection(box, 0.90, ARCFACE_TEMPLATE, image.size)]
+
+    monkeypatch.setattr(analyzer, "detect", detect)
+    frame = _jpeg()
+    people = [stationary, moving]
+    faces = await svc._maybe_scan_faces(cam, people, frame, 100, snapshot_frame=_jpeg(768, 576))
+    cam.tracker.update(people, frame, faces=faces, wall_ms=2000, stream_ms=1000)
+    (leave,) = cam.tracker.update([], b"", wall_ms=7000, stream_ms=6000)
+    assert [s["smartDetectSnapshotType"] for s in leave["smartDetectSnapshots"]] == ["person"]
+    assert faces == [] and calls == [True] + [False] * retry_calls
 
 
 async def test_aiport_emits_face_track_with_embedding_and_crop(tmp_path):

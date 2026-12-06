@@ -2171,6 +2171,8 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch)
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.acceleration.ffmpeg_hwaccel = "none"
     monkeypatch.setattr(svc, "_send_msg", AsyncMock(return_value=True))
+    scan_faces = AsyncMock(wraps=svc._maybe_scan_faces)
+    monkeypatch.setattr(svc, "_maybe_scan_faces", scan_faces)
     small = [_make_jpeg((0, 0, 0)), _make_jpeg((255, 255, 255))]
     big = []
     for color in ("black", "white"):
@@ -2212,6 +2214,9 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch)
         os.close(writer)
     # The first frame only seeds the baseline; the second is tracked with its 1280px twin.
     assert [call.args[1] for call in update.call_args_list] == [big[1]]
+    scan_faces.assert_awaited_once()
+    assert scan_faces.await_args.args[2] == small[1]
+    assert scan_faces.await_args.kwargs["snapshot_frame"] == big[1]
     assert cam.latest_frame_at > 0 and cam.snapshot_frames is None
 
 

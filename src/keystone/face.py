@@ -171,6 +171,15 @@ class FaceDetection:
             self.bbox[3] / max(1, h),
         )
 
+    def box_1000(self) -> tuple[int, int, int, int]:
+        """Protect 0..1000 integer [x, y, w, h] of the face box."""
+        x1, y1, x2, y2 = self.bbox_norm()
+        x = max(0, min(999, round(x1 * 1000)))
+        y = max(0, min(999, round(y1 * 1000)))
+        w = max(1, min(1000 - x, round((x2 - x1) * 1000)))
+        h = max(1, min(1000 - y, round((y2 - y1) * 1000)))
+        return (x, y, w, h)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "bbox": [round(v, 1) for v in self.bbox],
@@ -328,13 +337,7 @@ class DetectedFace:
         return face_quality_score(self.detection)
 
     def box_1000(self) -> tuple[int, int, int, int]:
-        """Protect 0..1000 integer ``[x, y, w, h]`` of the face box."""
-        x1, y1, x2, y2 = self.detection.bbox_norm()
-        x = max(0, min(999, round(x1 * 1000)))
-        y = max(0, min(999, round(y1 * 1000)))
-        w = max(1, min(1000 - x, round((x2 - x1) * 1000)))
-        h = max(1, min(1000 - y, round((y2 - y1) * 1000)))
-        return (x, y, w, h)
+        return self.detection.box_1000()
 
     def crop_jpeg(self, *, padding: float = 1.7, max_side: int = 320) -> bytes:
         return crop_square_face_jpeg(self.image, self.detection.bbox, padding=padding, max_side=max_side)
@@ -1621,6 +1624,19 @@ class FaceRecognizer:
         ]
         return dets, faces
 
+    def scan_frame(
+        self,
+        image_bytes: bytes,
+        regions: Sequence[tuple[float, float, float, float]] = (),
+        *,
+        frame_ts: int | None = None,
+    ) -> tuple[list[FaceDetection], list[DetectedFace]]:
+        """Return the detector proposals and the quality faces from one scan."""
+        if not self.ready:
+            return [], []
+        self.gallery.maybe_refresh()
+        return self._scan_image(load_image(image_bytes), image_bytes, frame_ts, regions)
+
     def detect_faces_in_frame(
         self,
         image_bytes: bytes,
@@ -1629,11 +1645,7 @@ class FaceRecognizer:
         frame_ts: int | None = None,
     ) -> list[DetectedFace]:
         """Quality faces (with 512-dim embeddings) in one frame; works with an empty gallery."""
-        if not self.ready:
-            return []
-        self.gallery.maybe_refresh()
-        _dets, faces = self._scan_image(load_image(image_bytes), image_bytes, frame_ts, regions)
-        return faces
+        return self.scan_frame(image_bytes, regions, frame_ts=frame_ts)[1]
 
     # Name used by the AI Port pipeline (kept as an alias for readability at call sites).
     detect_and_embed_frame = detect_faces_in_frame

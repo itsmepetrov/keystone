@@ -800,7 +800,7 @@ By default Keystone starts with the caption budget. If reasoning exhausts it bef
 
 ## Under the hood (Technical details)
 
-See [Dutch](docs/dutch-search.md), [French](docs/french-search.md) and [German](docs/german-search.md) Find Anything search for language setup and examples.
+See [Dutch](docs/dutch-search.md), [French](docs/french-search.md), [German](docs/german-search.md) and [Russian](docs/russian-search.md) Find Anything search for language setup and examples.
 
 ### Architecture & protocol compatibility
 

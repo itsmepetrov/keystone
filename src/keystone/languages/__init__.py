@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import cache
 
-from . import de, fr, nl
+from . import de, fr, nl, ru
 
 
 @dataclass(frozen=True)
@@ -60,20 +60,36 @@ LANGUAGES = {
         fr.translate_visual,
         name_joiners=fr.NAME_JOINERS,
     ),
+    "ru": SearchLanguage(
+        ru.NAME,
+        ru.detect_visual,
+        ru.detect_temporal,
+        ru.is_visual_term,
+        ru.has_negation,
+        ru.is_proper_name,
+        ru.temporal_aliases,
+        ru.strip_command,
+        ru.translate_visual,
+    ),
 }
 LANGUAGE_CODES = frozenset({"en", *LANGUAGES})
 
-# Common separated Dutch and French (SIV) registration forms contain both letters and digits.
-_PLATE = (
-    r"(?<![\w-])(?=[a-z0-9-]*[a-z])(?=[a-z0-9-]*[0-9])"
-    r"[a-z0-9]{1,3}-[a-z0-9]{1,3}-[a-z0-9]{1,3}(?![\w-])"
+# Common separated Dutch/French (SIV) and Russian registration forms.
+_PLATE = "|".join(
+    (
+        r"(?<![\w-])(?=[a-z0-9-]*[a-z])(?=[a-z0-9-]*[0-9])"
+        r"[a-z0-9]{1,3}-[a-z0-9]{1,3}-[a-z0-9]{1,3}(?![\w-])",
+        r"(?<![\w-])[АВЕКМНОРСТУХ] ?[0-9]{3} ?[АВЕКМНОРСТУХ]{2} ?[0-9]{2,3}(?![\w-]|[:.][0-9])",
+        r"(?<![\w-])[ABEKMHOPCTYX][0-9]{3}[ABEKMHOPCTYX]{2} ?[0-9]{2,3}(?![\w-]|[:.][0-9])",
+        r"(?<![\w-])(?-i:[ABEKMHOPCTYX] [0-9]{3} [ABEKMHOPCTYX]{2} [0-9]{2,3})(?![\w-]|[:.][0-9])",
+    )
 )
-_QUOTED = r""""[^"\n]+"|“[^”\n]+”|(?<!\w)'[^'\n]+'(?!\w)|‘[^’\n]+’"""
+_QUOTED = r""""[^"\n]+"|“[^”\n]+”|«[^»\n]+»|„[^“\n]+“|(?<!\w)'[^'\n]+'(?!\w)|‘[^’\n]+’"""
 
-_TITLE_WORD = r"[A-ZÀ-ÖØ-Þ][\w’'-]*"
+_TITLE_WORD = r"[A-ZÀ-ÖØ-ÞА-ЯЁ][\w’'-]*"
 _NAME_JOINERS = ("van", "de", "der", "den", "het", "ten", "of", "the", "and")
 # Inside a title name, only a joiner starts without a capital.
-_JOINER = re.compile(r"\s(?![A-ZÀ-ÖØ-Þ])\w+?(?:\s+|['’])")
+_JOINER = re.compile(r"\s(?![A-ZÀ-ÖØ-ÞА-ЯЁ])\w+?(?:\s+|['’])")
 
 
 @cache
@@ -151,7 +167,7 @@ def select_language(
         return LANGUAGES.get(configured)
     # Several profiles can claim shared words or dates ("5 oktober", "2-3-2026"); the one that
     # reads more of the query wins, and the first registered one wins a tie.
-    best, best_score = None, -1
+    best, best_score = None, (-1, False)
     for profile in LANGUAGES.values():
         parts = []
         end = 0
@@ -162,10 +178,9 @@ def select_language(
         parts.append(query[end:])
         probe = "".join(parts)
         command_hint = profile.strip_command(command_source) != command_source
-        if profile.detect_visual(probe, command_hint) or (
-            not visual_only and profile.detect_temporal(probe)
-        ):
-            score = _evidence(profile, probe, visual_only=visual_only)
+        visual = profile.detect_visual(probe, command_hint)
+        if visual or (not visual_only and profile.detect_temporal(probe)):
+            score = (_evidence(profile, probe, visual_only=visual_only), visual)
             if score > best_score:
                 best, best_score = profile, score
     return best or LANGUAGES.get(default)

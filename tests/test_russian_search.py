@@ -559,6 +559,36 @@ def test_overnight_last_month_and_dst(query, now, tz, start, end):
 @pytest.mark.parametrize(
     "query",
     [
+        "машина ночью с 2 до 4",
+        "машина ночью в 3 часа",
+        "машина ночью с 2:00 до 4:00",
+        "машина этой ночью с 2 до 4",
+        "машина сегодня ночью в 3 часа",
+    ],
+)
+def test_evening_night_clock_in_small_hours_raises_error(query):
+    evening = ms("2026-12-03 20:00")
+    with pytest.raises(ValueError, match="non-empty overnight time window"):
+        parse_time_window(query, evening, TZ.key, language=RUSSIAN)
+
+
+@pytest.mark.parametrize(
+    ("query", "start", "end"),
+    [
+        ("машина прошлой ночью с 2 до 4", "2026-12-03 02:00", "2026-12-03 04:00"),
+        ("машина вчера ночью в 3 часа", "2026-12-03 02:55", "2026-12-03 03:05"),
+    ],
+)
+def test_evening_previous_night_clock_in_small_hours_succeeds(query, start, end):
+    evening = ms("2026-12-03 20:00")
+    result = parse_time_window(query, evening, TZ.key, language=RUSSIAN)
+    assert result["visualQuery"] == "машина"
+    assert (result["startTime"], result["endTime"]) == (ms(start), ms(end))
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
         "собака сегодня утром в 20:00",
         "собака вчера вечером в 08:00",
         "собака сегодня утром в 8 вечера",

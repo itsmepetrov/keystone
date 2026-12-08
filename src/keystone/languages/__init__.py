@@ -137,10 +137,15 @@ def protected_spans(
     yield from sorted([*literals, *titles], key=lambda match: match.start())
 
 
+_PUNCT_TRAIL = (",", ";", ".", "!", "?", ":", ")", "]", "}")
+
+
 def _evidence(profile: SearchLanguage, probe: str, *, visual_only: bool = False) -> int:
     """Characters of the query a profile reads as its own words or time phrases."""
-    normalized = " ".join(token.strip(",.!?;:()[]{}").lower() for token in probe.split())
-    score = sum(len(word) for word in normalized.split() if profile.is_visual_term(word))
+    raw_tokens = probe.split()
+    norm_tokens = [token.strip(",.!?;:()[]{}").lower() for token in raw_tokens]
+    normalized = " ".join(norm_tokens)
+    score = sum(len(word) for word in norm_tokens if profile.is_visual_term(word))
     if visual_only:
         return score
     try:
@@ -151,6 +156,10 @@ def _evidence(profile: SearchLanguage, probe: str, *, visual_only: bool = False)
         end - start
         for start, end, alias in aliases
         if alias not in {normalized[start:end], "invalid_local_date"}
+        and (
+            not alias.startswith("@punct ")
+            or raw_tokens[normalized[:end].count(" ")].endswith(_PUNCT_TRAIL)
+        )
     )
 
 
@@ -166,7 +175,8 @@ def select_language(
     if configured != "auto":
         return LANGUAGES.get(configured)
     # Several profiles can claim shared words or dates ("5 oktober", "2-3-2026"); the one that
-    # reads more of the query wins, and the first registered one wins a tie.
+    # reads more of the query wins. On equal evidence, a profile that recognises the description
+    # beats one that only reads the time; otherwise the first registered one wins.
     best, best_score = None, (-1, False)
     for profile in LANGUAGES.values():
         parts = []

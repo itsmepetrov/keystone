@@ -25,6 +25,10 @@ def _norm(text: str) -> str:
     return " ".join(text.lower().replace("ё", "е").replace("’", "'").split())
 
 
+def _lookup(table: dict[str, str]) -> dict[str, str]:
+    return {_norm(word): value for word, value in table.items()}
+
+
 def _alternatives(terms: Iterable[str], *, space: str = " ") -> str:
     """Regex alternation matching ё/е equivalently, longest terms first."""
     normalized = {_norm(term) for term in terms}
@@ -91,46 +95,23 @@ def _fem_phrase(adj_stem: str, noun_stem: str, *, adj_endings: str = "hard") -> 
 
 
 def _masc_phrase(adj_stem: str, noun_stem: str, *, sibilant: bool = False) -> tuple[str, str]:
-    """Return (singular, plural) case forms for a masculine hard adj + consonant noun phrase."""
+    """Return (singular, plural) case forms for a masculine adj + consonant noun phrase."""
     if sibilant:
-        sg = "|".join(
-            (
-                f"{adj_stem}ий {noun_stem}",
-                f"{adj_stem}его {noun_stem}а",
-                f"{adj_stem}ему {noun_stem}у",
-                f"{adj_stem}им {noun_stem}ом",
-                f"{adj_stem}ем {noun_stem}е",
-            )
-        )
-        pl = "|".join(
-            (
-                f"{adj_stem}ие {noun_stem}ы",
-                f"{adj_stem}их {noun_stem}ов",
-                f"{adj_stem}им {noun_stem}ам",
-                f"{adj_stem}ими {noun_stem}ами",
-                f"{adj_stem}их {noun_stem}ах",
-            )
-        )
+        a_sg = ("ий", "его", "ему", "им", "ем")
+        a_pl = ("ие", "их", "им", "ими")
+        n_pl = "ы"
     else:
+        a_sg = ("ый", "ого", "ому", "ым", "ом")
+        a_pl = ("ые", "ых", "ым", "ыми")
         n_pl = "и" if noun_stem.endswith(("к", "г", "х")) else "ы"
-        sg = "|".join(
-            (
-                f"{adj_stem}ый {noun_stem}",
-                f"{adj_stem}ого {noun_stem}а",
-                f"{adj_stem}ому {noun_stem}у",
-                f"{adj_stem}ым {noun_stem}ом",
-                f"{adj_stem}ом {noun_stem}е",
-            )
-        )
-        pl = "|".join(
-            (
-                f"{adj_stem}ые {noun_stem}{n_pl}",
-                f"{adj_stem}ых {noun_stem}ов",
-                f"{adj_stem}ым {noun_stem}ам",
-                f"{adj_stem}ыми {noun_stem}ами",
-                f"{adj_stem}ых {noun_stem}ах",
-            )
-        )
+    sg = "|".join(
+        f"{adj_stem}{ae} {noun_stem}{ne}"
+        for ae, ne in zip(a_sg, ("", "а", "у", "ом", "е"), strict=True)
+    )
+    pl = "|".join(
+        f"{adj_stem}{ae} {noun_stem}{ne}"
+        for ae, ne in zip((*a_pl, a_pl[1]), (n_pl, "ов", "ам", "ами", "ах"), strict=True)
+    )
     return sg, pl
 
 
@@ -182,6 +163,14 @@ _GENITIVE_SINGULAR: dict[str, str] = {
     "улицы": "street",
     "дома": "house",
     "окна": "window",
+    "крыши": "roof",
+    "теплицы": "greenhouse",
+    "бани": "bathhouse",
+    "беседки": "gazebo",
+    "номера": "license plate",
+    "госномера": "license plate",
+    "доставки": "delivery",
+    "соседки": "neighbor",
     "куртки": "jacket",
     "шубы": "fur coat",
     "толстовки": "sweatshirt",
@@ -226,7 +215,7 @@ _CYRILLIC_MAKES = {
 # Inflections are explicit so unknown words, identifiers and compounds stay intact.
 _OBJECTS = {
     # People
-    "person": "человек|человека|человеку|человеком|человеке|кто-то|кто-нибудь|кого-то|кем-то",
+    "person": "человек|человека|человеку|человеком|человеке|кто-то|кто-нибудь|кого-то|кем-то|кто",
     "people": "люди|людей|людям|людьми|людях",
     "man": "мужчина|мужчину|мужчине|мужчиной|мужчиною|мужик|мужика|мужику|мужиком|мужике"
     "|парень|парня|парню|парнем|парне",
@@ -257,6 +246,14 @@ _OBJECTS = {
     "drivers": "водители|водителей|водителям|водителями|водителях",
     "worker": "рабочий|рабочего|рабочему|рабочим|рабочем|работник|работника|работнику|работником|работнике",
     "workers": "рабочие|рабочих|рабочими|работники|работников|работникам|работниками|работниках",
+    "neighbor": "сосед|соседа|соседу|соседом|соседе|соседка|соседку|соседке|соседкой",
+    "neighbors": "соседи|соседей|соседям|соседями|соседях|соседки|соседок|соседкам|соседками|соседках",
+    "visitor": "гость|гостя|гостю|гостем|госте|гостья|гостью|гостье|гостьей",
+    "visitors": "гости|гостей|гостям|гостями|гостях",
+    "security guard": "охранник|охранника|охраннику|охранником|охраннике",
+    "security guards": "охранники|охранников|охранникам|охранниками|охранниках",
+    "construction worker": "строитель|строителя|строителю|строителем|строителе",
+    "construction workers": "строители|строителей|строителям|строителями|строителях",
     "blond man": "мужчина блондин|мужчину блондина|мужчиной блондином|блондин|блондина|блондину|блондином|блондине",
     "blond woman": "женщина блондинка|девушка блондинка|женщину блондинку|девушку блондинку"
     "|блондинка|блондинку|блондинке|блондинкой|блондинкою",
@@ -396,6 +393,14 @@ _OBJECTS = {
     "carts": "тележки|тележек|тележкам|тележками|тележках",
     "stroller": _STROLLER_PHRASE_SG + "|коляска|коляску|коляске|коляской|коляскою",
     "strollers": _STROLLER_PHRASE_PL + "|коляски|колясок|коляскам|колясками|колясках",
+    "leash": "поводок|поводка|поводку|поводком|поводке",
+    "leashes": "поводки|поводков|поводкам|поводками|поводках",
+    "license plate": "номер|номеру|номером|номере|госномер|госномеру|госномером|госномере",
+    "license plates": "номера|номеров|номерам|номерами|номерах|госномера|госномеров|госномерами",
+    "food delivery": "доставка еды|доставку еды|доставки еды|доставке еды|доставкой еды",
+    "delivery": "доставка|доставку|доставке|доставкой",
+    "deliveries": "доставки|доставок|доставкам|доставками|доставках",
+    "food": "еда|еды|еде|еду|едой|едою",
     # Places
     "front door": "входная дверь|входной двери|входную дверь|входной дверью",
     "front doors": "входные двери|входных дверей|входных дверях",
@@ -429,9 +434,27 @@ _OBJECTS = {
     "barriers": "шлагбаумы|шлагбаумов|шлагбаумам|шлагбаумами|шлагбаумах",
     "mailbox": _MAILBOX_SG,
     "mailboxes": _MAILBOX_PL,
+    "roof": "крыша|крышу|крыше|крышей|крышею",
+    "roofs": "крыши|крыш|крышам|крышами|крышах",
     "balcony": "балкон|балкона|балкону|балконом|балконе",
+    "balconies": "балконы|балконов|балконам|балконами|балконах",
     "sidewalk": "тротуар|тротуара|тротуару|тротуаром|тротуаре",
+    "sidewalks": "тротуары|тротуаров|тротуарам|тротуарами|тротуарах",
     "lawn": "газон|газона|газону|газоном|газоне",
+    "lawns": "газоны|газонов|газонам|газонами|газонах",
+    "greenhouse": "теплица|теплицу|теплице|теплицей|теплицею",
+    "greenhouses": "теплицы|теплиц|теплицам|теплицами|теплицах",
+    "shed": "сарай|сарая|сараю|сараем|сарае",
+    "sheds": "сараи|сараев|сараям|сараями|сараях",
+    "bathhouse": "баня|баню|бане|баней|банею",
+    "bathhouses": "бани|бань|баням|банями|банях",
+    "gazebo": "беседка|беседку|беседке|беседкой|беседкою",
+    "gazebos": "беседки|беседок|беседкам|беседками|беседках",
+    "well": "колодец|колодца|колодцу|колодцем|колодце",
+    "wells": "колодцы|колодцев|колодцам|колодцами|колодцах",
+    "pool": "бассейн|бассейна|бассейну|бассейном|бассейне",
+    "pools": "бассейны|бассейнов|бассейнам|бассейнами|бассейнах",
+    "swing": "качели|качелей|качелям|качелями|качелях",
     # Clothing
     "reflective vest": f"{_REFLECTIVE_VEST_SG}|{_REFLECTIVE_VEST_F_SG}|{_SIGNAL_VEST_SG}",
     "reflective vests": f"{_REFLECTIVE_VEST_PL}|{_REFLECTIVE_VEST_F_PL}|{_SIGNAL_VEST_PL}",
@@ -599,6 +622,9 @@ _ACTION_PHRASES = {
     "|кладёт посылку|положил посылку|положила посылку|принёс посылку|принесла посылку",
     "picking up a package": "забирает посылку|забрал посылку|забрала посылку",
     "in the parking lot": "на парковке",
+    "without a leash": "без поводка",
+    "on a leash": "на поводке",
+    "with license plate": "с номером|с госномером",
 }
 
 _GROUPS = {
@@ -611,6 +637,10 @@ _GROUPS = {
     "standing": "стоит|стоят|стоял|стояла|стояли|стоящий|стоящая|стоящие|стоящего|стоящую",
     "running": "бежит|бегут|бежал|бежала|бежали|бегущий|бегущая|бегущие|бегущего|бегущую"
     "|бегает|бегают|бегал|бегала|бегали",
+    "playing": "играет|играют|играл|играла|играли|играющий|играющая|играющие",
+    "driving in": "въезжает|въезжают|въехал|въехала|въехали|въезжающий"
+    "|заезжает|заезжают|заехал|заехала|заехали",
+    "driving out": "выезжает|выезжают|выехал|выехала|выехали|выезжающий",
     "driving": "едет|едут|ехал|ехала|ехали|едущий|едущая|едущие|едущего|едущую"
     "|ездит|ездят|ездил|ездила|ездили|проезжает|проезжают|проехал|проехала|проехали",
     "parking": "паркуется|паркуются|парковался|парковалась|парковались"
@@ -621,17 +651,27 @@ _GROUPS = {
     "barking": "лает|лают|лаял|лаяла|лаяли|лающий|лающая|лающие",
     "lying down": "лежит|лежат|лежал|лежала|лежали|лежащий|лежащая|лежащие",
     "sitting": "сидит|сидят|сидел|сидела|сидели|сидящий|сидящая|сидящие",
+    "opening": "открывает|открывают|открывал|открывала|открывали|открыл|открыла|открыли"
+    "|открывающий|открывающая",
+    "closing": "закрывает|закрывают|закрывал|закрывала|закрывали|закрыл|закрыла|закрыли"
+    "|закрывающий|закрывающая",
+    "digging": "копает|копают|копал|копала|копали|копающий|копающая",
+    "waiting": "ждёт|ждут|ждал|ждала|ждали|ждущий|ждущая|ждущие",
+    "climbing over": "перелезает через|перелезают через|перелезал через|перелезала через|перелезали через"
+    "|перелез через|перелезла через|перелезли через|лезет через|лезут через|лез через|лезла через|лезли через",
+    "climbing": "перелезает|перелезают|перелезал|перелезала|перелезали|перелез|перелезла|перелезли"
+    "|лезет|лезут|лез|лезла|лезли",
     "approaching": "подходит|подходят|подходил|подходила|подходили"
     "|подъезжает|подъезжают|подъехал|подъехала|подъехали"
     "|приближается|приближаются|приближался|приближалась",
     "arriving": "приходит|приходят|приходил|приходила|приходили|пришёл|пришла|пришли"
-    "|приезжает|приезжают|приехал|приехала|приехали",
+    "|приезжает|приезжают|приезжал|приезжала|приезжали|приехал|приехала|приехали",
     "entering": "заходит|заходят|заходил|заходила|заходили|зашёл|зашла|зашли"
-    "|входит|входят|вошёл|вошла|вошли|заезжает|заезжают|заехал|заехала|заехали",
+    "|входит|входят|входил|входила|входили|вошёл|вошла|вошли",
+    "exiting": "выходит|выходят|выходил|выходила|выходили|вышел|вышла|вышли",
     "leaving": "уходит|уходят|уходил|уходила|уходили|ушёл|ушла|ушли"
-    "|выходит|выходят|вышел|вышла|вышли"
-    "|уезжает|уезжают|уехал|уехала|уехали|выезжает|выезжают|выехал|выехала|выехали",
-    "knocking": "стучит|стучат|стучится|стучатся",
+    "|уезжает|уезжают|уезжал|уезжала|уезжали|уехал|уехала|уехали",
+    "knocking": "стучит|стучат|стучал|стучала|стучали|стучится|стучатся|стучался|стучалась",
     "with": "с|со",
     "without": "без|безо",
     "next to": "рядом с|рядом со",
@@ -645,6 +685,7 @@ _GROUPS = {
     "through": "через",
     "along": "вдоль|по",
     "towards": "к|ко",
+    "to": "до",
     "from": "от|из",
     "in": "в|во",
     "on": "на",
@@ -662,28 +703,32 @@ _GROUPS = {
     "never": "никогда",
     "nowhere": "нигде",
     "one": "один|одна|одно|одну",
-    "two": "два|две|двумя|двух",
-    "three": "три|тремя|трёх",
-    "four": "четыре|четырьмя|четырёх",
-    "five": "пять|пятью|пяти",
+    "two": "два|две|двумя|двух|двое|двоих|двоим|двоими|пара|пару",
+    "three": "три|тремя|трёх|трое|троих|троим|троими",
+    "four": "четыре|четырьмя|четырёх|четверо|четверых|четверым|четверыми",
+    "five": "пять|пятью|пяти|пятеро|пятерых",
     "six": "шесть",
     "seven": "семь",
     "eight": "восемь",
     "nine": "девять",
     "ten": "десять",
     "several": "несколько|нескольких",
+    "many": "много|многие|многих",
+    "few": "мало",
 }
 
 _DROP = "\0"
 _VISUAL = {
     **{_norm(form): english for english, forms in _GROUPS.items() for form in forms.split("|")},
-    # Relative pronouns read better dropped for CLIP ("человек, который идёт" -> "person walking").
+    # Relative pronouns and unmapped recency adverbs are dropped so they do not pollute CLIP text.
     "который": _DROP,
     "которая": _DROP,
     "которое": _DROP,
     "которые": _DROP,
     "которого": _DROP,
     "которую": _DROP,
+    "только что": _DROP,
+    "недавно": _DROP,
 }
 
 # Longest phrases win. Hyphens extend a token.
@@ -791,7 +836,7 @@ _WEARING = re.compile(
 # Singular items in instrumental case after "с"/"со": "женщина с сумкой" -> "woman with a bag".
 _WITH_SINGULAR_FORMS = (
     "коробкой|коробкою|посылкой|посылкою|сумкой|сумкою|пакетом|рюкзаком|зонтом|зонтиком"
-    "|тележкой|тележкою|коляской|коляскою|детской коляской"
+    "|тележкой|тележкою|коляской|коляскою|детской коляской|поводком"
     "|собакой|собакою|псом|щенком|кошкой|кошкою|котом|котёнком|ребёнком"
     "|бородой|бородою|усами|велосипедом|великом|самокатом|электросамокатом"
     "|чемоданом|портфелем"
@@ -800,6 +845,52 @@ _WITH_SINGULAR = re.compile(
     rf"(?<!{_VISUAL_TOKEN_CHARS})(?<!рядом\s)(?:с|со)\s+"
     rf"(?=(?:{_COLOR_OR_MOD}\s+)*{_alternatives(_WITH_SINGULAR_FORMS.split('|'), space=r'\s+')}"
     rf"(?!{_VISUAL_TOKEN_CHARS}))",
+    re.IGNORECASE,
+)
+
+# After 2+ or a plural quantifier, "человека"/"человек" means "people" ("два человека" -> "two people").
+_PLURAL_PEOPLE_WORDS = (
+    "два",
+    "две",
+    "двух",
+    "двое",
+    "двоих",
+    "три",
+    "трёх",
+    "трое",
+    "троих",
+    "четыре",
+    "четырёх",
+    "четверо",
+    "четверых",
+    "пять",
+    "пяти",
+    "пятеро",
+    "пятерых",
+    "шесть",
+    "шести",
+    "шестеро",
+    "семь",
+    "семи",
+    "семеро",
+    "восемь",
+    "восьми",
+    "девять",
+    "девяти",
+    "десять",
+    "десяти",
+    "несколько",
+    "нескольких",
+    "много",
+    "многие",
+    "многих",
+    "мало",
+    "пара",
+    "пару",
+)
+_PLURAL_PEOPLE = re.compile(
+    rf"(?<!{_VISUAL_TOKEN_CHARS})(?P<qty>[2-9]|[1-9][0-9]+|{_alternatives(_PLURAL_PEOPLE_WORDS)})\s+"
+    rf"(?:человека|человек)(?!{_VISUAL_TOKEN_CHARS})",
     re.IGNORECASE,
 )
 
@@ -847,9 +938,29 @@ _PLACE_KEYS = (
     "window",
     "barrier",
     "mailbox",
+    "roof",
     "balcony",
     "sidewalk",
     "lawn",
+    "greenhouse",
+    "shed",
+    "bathhouse",
+    "gazebo",
+    "well",
+    "pool",
+    "swing",
+)
+_DRIVE_IN_VERBS = (
+    "въезжает",
+    "въезжают",
+    "въехал",
+    "въехала",
+    "въехали",
+    "заезжает",
+    "заезжают",
+    "заехал",
+    "заехала",
+    "заехали",
 )
 # Include the genitive-singular English nouns already resolved by _GENITIVE_SG_PATTERN as well as
 # direct Russian place forms.
@@ -868,6 +979,72 @@ _PLACE_PREP_MAP = {
             "подъехали к",
         ),
         "approaching the",
+    ),
+    **dict.fromkeys(
+        (f"{verb} {prep}" for verb in _DRIVE_IN_VERBS for prep in ("в", "во")),
+        "driving into the",
+    ),
+    **dict.fromkeys((f"{verb} на" for verb in _DRIVE_IN_VERBS), "driving onto the"),
+    **dict.fromkeys(
+        (
+            f"{verb} {prep}"
+            for verb in ("выезжает", "выезжают", "выехал", "выехала", "выехали")
+            for prep in ("из", "с", "со")
+        ),
+        "driving out of the",
+    ),
+    **dict.fromkeys(
+        (
+            f"{verb} {prep}"
+            for verb in (
+                "заходит",
+                "заходят",
+                "заходил",
+                "заходила",
+                "заходили",
+                "зашёл",
+                "зашла",
+                "зашли",
+                "входит",
+                "входят",
+                "входил",
+                "входила",
+                "входили",
+                "вошёл",
+                "вошла",
+                "вошли",
+            )
+            for prep in ("в", "во")
+        ),
+        "entering the",
+    ),
+    **dict.fromkeys(
+        (
+            f"{verb} из"
+            for verb in ("выходит", "выходят", "выходил", "выходила", "выходили", "вышел", "вышла", "вышли")
+        ),
+        "exiting the",
+    ),
+    **dict.fromkeys(
+        (
+            f"{verb} через"
+            for verb in (
+                "перелезает",
+                "перелезают",
+                "перелезал",
+                "перелезала",
+                "перелезали",
+                "перелез",
+                "перелезла",
+                "перелезли",
+                "лезет",
+                "лезут",
+                "лез",
+                "лезла",
+                "лезли",
+            )
+        ),
+        "climbing over the",
     ),
     "у": "at the",
     "возле": "near the",
@@ -891,6 +1068,7 @@ _PLACE_PREP_MAP = {
     "вокруг": "around the",
     "внутри": "inside the",
 }
+_PLACE_PREP_LOOKUP = _lookup(_PLACE_PREP_MAP)
 _PLACE_NOUN_TOKENS = [
     *(form for key in _PLACE_KEYS for form in _OBJECTS[key].split("|")),
     *_PLACE_KEYS,
@@ -903,7 +1081,7 @@ _PLACE_PREP_PATTERN = re.compile(
 )
 
 _HELD = re.compile("\x01([0-9]+)\x01")
-_DROP_WITH_COMMA = re.compile(rf"(?:,\s*{_DROP}|{_DROP}[^\S\n]*)")
+_DROP_WITH_COMMA = re.compile(rf"(?:,\s*{_DROP}|{_DROP}[^\S\n]+|[^\S\n]*{_DROP})")
 # "a" before a vowel sound: "with a umbrella" -> "with an umbrella", "a orange" -> "an orange".
 _INDEFINITE = re.compile(r"(?<![\w'’-])a(?=\s+(?:[aeioAEIO]|umbrella))")
 
@@ -948,9 +1126,10 @@ def translate_visual(query: str) -> str:
 
     query = _GENITIVE_SG_PATTERN.sub(_genitive_sg, query)
     query = _PLACE_PREP_PATTERN.sub(
-        lambda match: hold(_PLACE_PREP_MAP.get(_norm(match["prep"]), match["prep"]) + " "),
+        lambda match: hold(_PLACE_PREP_LOOKUP.get(_norm(match["prep"]), match["prep"]) + " "),
         query,
     )
+    query = _PLURAL_PEOPLE.sub(lambda match: f"{match['qty']} {hold('people')}", query)
 
     def replace(match: re.Match[str]) -> str:
         phrase = _norm(match[0])
@@ -977,12 +1156,18 @@ _NUMBERS: dict[str, int] = {
     "два": 2,
     "две": 2,
     "двух": 2,
+    "двое": 2,
+    "двумя": 2,
     "пара": 2,
     "пару": 2,
     "три": 3,
     "трёх": 3,
+    "трое": 3,
+    "тремя": 3,
     "четыре": 4,
     "четырёх": 4,
+    "четверо": 4,
+    "четырьмя": 4,
     "пять": 5,
     "пяти": 5,
     "шесть": 6,
@@ -1049,6 +1234,8 @@ _WEEKDAYS: dict[str, str] = {
         "sunday",
     ),
 }
+_WEEKDAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_WEEKDAY_ORDER = {name: i for i, name in enumerate(_WEEKDAY_NAMES)}
 
 _MONTH_GROUPS: list[tuple[str, tuple[str, ...]]] = [
     ("january", ("январь", "января", "январе", "янв")),
@@ -1090,22 +1277,29 @@ _SPANS: dict[str, str] = {
     "вчера": "yesterday",
     "позавчера": "2 days ago",
     "сегодня утром": "this morning",
+    "сегодня рано утром": "this morning",
     "этим утром": "this morning",
-    "сегодня с утра": "this morning",
     "сегодня днём": "this afternoon",
     "сегодня вечером": "this evening",
+    "сегодня поздно вечером": "this evening",
     "этим вечером": "this evening",
     "вчера утром": "yesterday morning",
+    "вчера рано утром": "yesterday morning",
     "вчера днём": "yesterday afternoon",
     "вчера вечером": "yesterday evening",
+    "вчера поздно вечером": "yesterday evening",
     "позавчера утром": "2 days ago morning",
+    "позавчера рано утром": "2 days ago morning",
     "позавчера днём": "2 days ago afternoon",
     "позавчера вечером": "2 days ago evening",
+    "позавчера поздно вечером": "2 days ago evening",
     "этой ночью": "recent_overnight",
     "сегодня ночью": "recent_overnight",
+    "сегодня поздно ночью": "recent_overnight",
     "прошлой ночью": "last night",
     "минувшей ночью": "last night",
     "вчера ночью": "last night",
+    "вчера поздно ночью": "last night",
     "на этой неделе": "this week",
     "этой неделе": "this week",
     "эта неделя": "this week",
@@ -1123,12 +1317,21 @@ _SPANS: dict[str, str] = {
     "прошлые выходные": "last weekend",
     "в минувшие выходные": "last weekend",
     "на минувших выходных": "last weekend",
+    "в этом месяце": "this_month",
+    "этом месяце": "this_month",
+    "этот месяц": "this_month",
+    "за этот месяц": "this_month",
     "в прошлом месяце": "last month",
     "прошлый месяц": "last month",
     "прошлом месяце": "last month",
+    "рано утром": "morning",
     "утром": "morning",
+    "до обеда": "morning",
     "днём": "afternoon",
+    "после обеда": "afternoon",
+    "поздно вечером": "evening",
     "вечером": "evening",
+    "поздно ночью": "night",
     "ночью": "night",
 }
 
@@ -1161,14 +1364,19 @@ _DAY_CUTOFF_TARGETS: dict[str, str] = {
     "сегодня": "today",
 }
 _DAYPART_SINCE_TARGETS: dict[str, str] = {
-    "вчерашнего вечера": "yesterday evening",
-    "вчерашнего утра": "yesterday morning",
-    "сегодняшнего утра": "this morning",
+    "утра": "since 5:00",
+    "сегодняшнего утра": "today since 5:00",
+    "вчерашнего утра": "yesterday since 5:00",
+    "позавчерашнего утра": "2 days ago since 5:00",
+    "обеда": "since 12:00",
+    "сегодняшнего обеда": "today since 12:00",
+    "вчерашнего обеда": "yesterday since 12:00",
+    "вечера": "since 18:00",
+    "сегодняшнего вечера": "today since 18:00",
+    "вчерашнего вечера": "yesterday since 18:00",
+    "позавчерашнего вечера": "2 days ago since 18:00",
+    "ночи": "since 18:00",
 }
-
-
-def _lookup(table: dict[str, str]) -> dict[str, str]:
-    return {_norm(word): value for word, value in table.items()}
 
 
 _NUMBER_KEYS = {_norm(word): number for word, number in _NUMBERS.items()}
@@ -1186,8 +1394,10 @@ _QTY = rf"(?:[0-9]{{1,6}}|несколько|нескольких|{_alternatives
 _UNIT = _alternatives(_UNITS)
 _BARE_AGO_UNIT = _alternatives(_BARE_AGO_UNITS)
 _HOUR = rf"(?:[01]?[0-9]|2[0-3]|{_alternatives(w for w, n in _NUMBERS.items() if n <= 23)})"
+_HOUR_END = rf"(?:24|{_HOUR})"
 _HOUR_WORD = r"(?:час(?:а|ов|ами)?|ч)"
 _HOUR_SUFFIX = re.compile(rf" {_HOUR_WORD}$")
+_HOUR_24 = re.compile(rf"24(?::00| {_HOUR_WORD})?")
 _MINUTE_WORD = r"(?:минут(?:ы|у)?|мин)"
 _MERIDIEM_WORDS = r"(?:утра|дня|вечера|ночи)"
 _NAMED_CLOCK = r"(?:полдень|полудня|полудню|полночь|полуночи)"
@@ -1202,6 +1412,9 @@ _WORD_CLOCK = (
 _EXPLICIT_CLOCK = rf"(?:{_HM_COLON}|{_HM_DOT}(?: {_HOUR_WORD})?|{_WORD_CLOCK}|{_NAMED_CLOCK})"
 _SURE_CLOCK = rf"(?:{_EXPLICIT_CLOCK}|{_HOUR}(?= {_MERIDIEM_WORDS}(?!\S)))"
 _CLOCK_OR_HOUR = rf"(?:{_EXPLICIT_CLOCK}|{_HOUR})"
+_END_EXPLICIT_CLOCK = rf"(?:24:00|24 {_HOUR_WORD}|{_EXPLICIT_CLOCK})"
+_END_SURE_CLOCK = rf"(?:{_END_EXPLICIT_CLOCK}|{_HOUR}(?= {_MERIDIEM_WORDS}(?!\S)))"
+_END_CLOCK_OR_HOUR = rf"(?:{_END_EXPLICIT_CLOCK}|{_HOUR_END})"
 _CLOCK_PARTS = re.compile(
     rf"(?P<hour>{_HOUR})(?:(?:[:.](?P<minute>[0-5][0-9]))(?: {_HOUR_WORD})?"
     rf"| {_HOUR_WORD}(?: (?P<wminute>[0-5][0-9])(?: {_MINUTE_WORD})?)?)?"
@@ -1216,15 +1429,22 @@ def _meridiem(name: str) -> str:
 _CLOCK_RANGE = (
     r"(?P<range_open>с|со|от|между) "
     rf"(?=(?:{_SURE_CLOCK}(?: {_MERIDIEM_WORDS})?) (?:до|по|и) "
-    rf"|{_HOUR} (?:до|по|и) {_SURE_CLOCK}(?: {_MERIDIEM_WORDS})?(?!\S))"
+    rf"|{_HOUR} (?:до|по|и) {_END_SURE_CLOCK}(?: {_MERIDIEM_WORDS})?(?!\S))"
     rf"(?P<start>{_CLOCK_OR_HOUR}){_meridiem('start_meridiem')} "
     r"(?P<range_link>до|по|и) "
-    rf"(?P<end>{_CLOCK_OR_HOUR}){_meridiem('end_meridiem')}"
+    rf"(?P<end>{_END_CLOCK_OR_HOUR}){_meridiem('end_meridiem')}"
+)
+# Bare hour ranges ("с 10 до 12", "от 10 до 12", "между 10 и 12") become clock ranges when not
+# followed by a countable noun ("с 2 до 5 человек", "с 3 до 5 подъезда").
+_BARE_CLOCK_RANGE = (
+    rf"(?:с|со|от) (?P<bare_start>{_HOUR}) до (?P<bare_end>{_HOUR_END})"
+    rf"|между (?P<bare_mstart>{_HOUR}) и (?P<bare_mend>{_HOUR_END})"
 )
 _CLOCK_BOUND = (
     rf"(?P<bound>{_alternatives(_CLOCK_BOUNDS)}) "
     rf"(?P<clock>{_SURE_CLOCK}){_meridiem('meridiem')}"
 )
+_LUNCH_TIME = r"(?P<lunch>в обед)"
 # Lone qualified clock without preposition: "3 часа дня", "8 часов вечера", "8:30 вечера".
 # A bare "3 дня" or "2 ночи" without "в" or "час(а/ов)" is a count of days/nights, not a clock.
 _LONE_CLOCK = (
@@ -1237,7 +1457,8 @@ _DURATION = (
     rf"|(?:(?:около|примерно) )?(?P<bare_ago>{_BARE_AGO_UNIT}) назад"
     rf"|(?:(?:за|в течени[еи]) )?{_LAST_MOD} (?:(?P<rolling>{_QTY}) )?(?P<rolling_unit>{_UNIT})"
     rf"|(?:(?:за|в течени[еи]) )?(?:{_LAST_MOD} )?(?P<rolling_half>полчаса|полдня)"
-    rf"|за (?P<for_qty>пару|несколько) (?P<for_unit>{_UNIT})"
+    rf"|(?:за|в течени[еи]) (?P<for_qty>{_QTY}) (?P<for_unit>{_UNIT})"
+    rf"|(?:за|в течени[еи]) (?P<for_bare>минуту|минуты|час|часа|день|дня|сутки|суток|неделю|недели|месяц|месяца)"
 )
 
 _WEEKDAY = _alternatives(_WEEKDAYS)
@@ -1245,7 +1466,12 @@ _MONTH = _alternatives(_MONTHS)
 _YEAR_SUFFIX = r"(?: (?:года|г))?"
 _ISO_DATE = r"[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}"
 _DOT_DATE = r"(?:0?[1-9]|[12][0-9]|3[01])\.(?:0?[1-9]|1[0-2])(?:\.(?:[0-9]{4}|[0-9]{2}))?"
+_DAY_NUM = r"[0-9]{1,2}(?:-(?:го|его|е))?"
 
+_OVERNIGHT_WEEKDAY = (
+    rf"(?:(?:в )?ночь|ночью) (?:(?:с|со) (?P<night_from>{_WEEKDAY}) )?на (?P<night_to>{_WEEKDAY})"
+    rf"|(?:(?:в )?ночь|ночью) (?:(?:со? )?вчера )?на (?P<night_today>сегодня)"
+)
 _WEEKDAY_RANGE = (
     rf"(?:(?:с|со|от|между) )?(?P<first_wd>{_WEEKDAY}) (?:по|до|и) (?P<last_wd>{_WEEKDAY})"
 )
@@ -1254,16 +1480,24 @@ _DOTTED_DATE_RANGE = (
     rf"(?P<dot_range_link>по|до|и) (?P<last_dot>{_DOT_DATE})"
 )
 _DATE_RANGE = (
-    r"(?:с|со|от|между) (?P<first_day>[0-9]{1,2})"
+    rf"(?:с|со|от|между) (?P<first_day>{_DAY_NUM})"
     rf"(?: (?P<first_month>{_MONTH})(?: (?P<first_year>[0-9]{{4}}){_YEAR_SUFFIX})?)? "
-    rf"(?:по|до|и) (?P<last_day>[0-9]{{1,2}}) (?P<last_month>{_MONTH})"
+    rf"(?:по|до|и) (?P<last_day>{_DAY_NUM}) (?P<last_month>{_MONTH})"
     rf"(?: (?P<range_year>[0-9]{{4}}){_YEAR_SUFFIX})?"
+)
+_ORDINAL_DAY_RANGE = (
+    r"(?:с|со|от|между) (?P<ord_first>[0-9]{1,2})-(?:го|его|е) "
+    r"(?:по|до|и) (?P<ord_last>[0-9]{1,2})-(?:го|его|е)(?P<ord_range_chisla> числа)?"
 )
 _DATE_CUTOFF = _alternatives(_DATE_CUTOFFS)
 _MONTH_DAY = (
     rf"(?:(?P<date_bound>{_DATE_CUTOFF}) )?"
-    rf"(?P<month_day>[0-9]{{1,2}}) (?P<month_name>{_MONTH})"
+    rf"(?P<month_day>{_DAY_NUM}) (?P<month_name>{_MONTH})"
     rf"(?: (?P<date_year>[0-9]{{4}}){_YEAR_SUFFIX})?"
+)
+_BARE_ORDINAL_DAY = (
+    rf"(?:(?P<ord_bound>{_DATE_CUTOFF}) )?"
+    r"(?P<ord_day>[0-9]{1,2})-(?:го|его|е)(?P<ord_chisla> числа)?"
 )
 _MONTH_SPAN = (
     rf"(?:в|во|за) (?P<span_month>{_MONTH})"
@@ -1278,6 +1512,7 @@ _DMY = (
 # Without a year or cutoff, a hyphenated pair before a unit or object is a count ("2-3 машины").
 _OBJECT_FORMS = [form for forms in _OBJECTS.values() for form in forms.split("|")]
 _QUANTITY_FOLLOWER = re.compile(rf" (?:{_UNIT}|{_alternatives(_OBJECT_FORMS)})(?!\S)")
+_TRAILING_TEMPORAL_OR_PUNCT = re.compile(rf" (?:{_ISO_DATE}|[-–—/])(?!\S)")
 _DAY_CUTOFF = (
     rf"(?P<day_bound>{_DATE_CUTOFF}) (?P<bound_day>{_alternatives(_DAY_CUTOFF_TARGETS)})"
 )
@@ -1296,8 +1531,10 @@ _TEMPORAL_PATTERN = re.compile(
     r"(?<!\S)(?:"
     + "|".join(
         (
+            _OVERNIGHT_WEEKDAY,
             _DATE_RANGE,
             _DOTTED_DATE_RANGE,
+            _ORDINAL_DAY_RANGE,
             _WEEKDAY_RANGE,
             _CLOCK_RANGE,
             _DURATION,
@@ -1307,10 +1544,13 @@ _TEMPORAL_PATTERN = re.compile(
             _DAYPART_SINCE,
             _DAY_CUTOFF,
             _CLOCK_BOUND,
+            _LUNCH_TIME,
             _DMY,
             _NAMED_SPAN,
             _WEEKDAY_EXPR,
             _LONE_CLOCK,
+            _BARE_CLOCK_RANGE,
+            _BARE_ORDINAL_DAY,
         )
     )
     + r")(?!\S)"
@@ -1341,6 +1581,8 @@ def _hour_minute(value: str) -> tuple[int, int, bool]:
         return 0, 0, True
     if key in {"час", "часа"}:
         return 1, 0, False
+    if _HOUR_24.fullmatch(key):
+        return 24, 0, True
     parts = _CLOCK_PARTS.fullmatch(key)
     assert parts is not None
     hour_text = parts["hour"]
@@ -1356,12 +1598,17 @@ def _resolve(
     """Resolve a 12-hour or 24-hour clock against its qualifier and/or named daypart."""
     hour, minute, fixed = _hour_minute(value)
     closing = range_end and minute == 0
+    if hour == 24:
+        if not closing:
+            raise ValueError("24:00 is only valid as the end of a clock range")
+        hour = 0
     if meridiem:
         qualifier = _norm(meridiem)
         if daypart is not None and daypart not in _QUALIFIER_PARTS[qualifier]:
             raise ValueError("The search contains conflicting daypart qualifiers")
-        # "12 ночи" is midnight (00:00); "11 ночи" is 23:00; "3 часа дня" is 15:00; "8 вечера" is 20:00.
-        if qualifier == "ночи" and hour == 12 and not fixed:
+        # "12 ночи" (and closing "12 вечера") is midnight (00:00); "11 ночи" is 23:00;
+        # "3 часа дня" is 15:00; "8 вечера" is 20:00.
+        if (qualifier == "ночи" or (qualifier == "вечера" and closing)) and hour == 12 and not fixed:
             hour = 0
         else:
             later = qualifier in {"вечера", "дня"} or (
@@ -1408,6 +1655,8 @@ def _units(unit: str, plural: bool) -> str:
 
 
 def _daypart(fields: dict[str, str | None]) -> str | None:
+    if fields["night_to"] or fields["night_today"]:
+        return "night"
     if not fields["span"]:
         return None
     alias = _SPAN_KEYS[_norm(fields["span"])]
@@ -1418,14 +1667,22 @@ def _daypart(fields: dict[str, str | None]) -> str | None:
 
 
 def _has_day_anchor(fields: dict[str, str | None]) -> bool:
-    if fields["weekday"] or fields["month_name"] or fields["iso_date"]:
-        return True
-    if fields["sep"] and not fields["clock"]:
+    if (
+        fields["weekday"]
+        or fields["month_name"]
+        or fields["iso_date"]
+        or fields["ord_day"]
+        or fields["sep"]
+    ):
         return True
     if fields["span"]:
         alias = _SPAN_KEYS[_norm(fields["span"])]
         return alias in _DAY_SPANS or alias.startswith(("today ", "yesterday ", "2 days ago ", "this "))
     return False
+
+
+def _day_int(value: str) -> int:
+    return int(value.partition("-")[0])
 
 
 def _format_dmy(day: int, month: int, raw_year: str | None) -> str:
@@ -1467,10 +1724,30 @@ def _dotted_range_as_clocks(fields: dict[str, str | None], day_context: bool) ->
 def _is_clock(fields: dict[str, str | None], day_context: bool) -> bool:
     return bool(
         fields["start"]
+        or fields["bare_start"]
+        or fields["bare_mstart"]
+        or fields["lunch"]
         or fields["lone"]
         or (fields["bound"] and not _dotted_bound_as_date(fields, day_context))
         or _dotted_range_as_clocks(fields, day_context)
     )
+
+
+def _is_bare_candidate(fields: dict[str, str | None]) -> bool:
+    return bool(
+        fields["bare_start"]
+        or fields["bare_mstart"]
+        or (fields["ord_day"] and not fields["ord_chisla"])
+        or (fields["ord_first"] and not fields["ord_range_chisla"])
+    )
+
+
+def _valid_bare_ordinal(fields: dict[str, str | None]) -> bool:
+    if fields["ord_day"]:
+        return 1 <= int(fields["ord_day"]) <= 31
+    if fields["ord_first"]:
+        return 1 <= int(fields["ord_first"]) <= 31 and 1 <= int(fields["ord_last"]) <= 31
+    return True
 
 
 def _dot_date(value: str) -> str:
@@ -1479,27 +1756,27 @@ def _dot_date(value: str) -> str:
 
 
 def _clock_range(fields: dict[str, str | None], daypart: str | None) -> str:
-    start_meridiem, end_meridiem = fields["start_meridiem"], fields["end_meridiem"]
+    start_meridiem, end_meridiem = fields.get("start_meridiem"), fields.get("end_meridiem")
+    end_raw, _, end_fixed = _hour_minute(fields["end"])
     end_hour, end_minute = _resolve(fields["end"], end_meridiem, daypart, range_end=True)
     start_hour, _, start_fixed = _hour_minute(fields["start"])
     if end_meridiem and not start_meridiem and not start_fixed:
-        end_raw = _hour_minute(fields["end"])[0]
         end_qual = _norm(end_meridiem)
         if start_hour <= end_raw < 12:
             start_meridiem = end_meridiem
-        elif start_hour > end_raw and end_qual in {"утра", "ночи"} and start_hour < 12:
+        elif (
+            (start_hour > end_raw and end_qual in {"утра", "ночи"} and start_hour < 12)
+            or (end_raw == 12 and end_qual in {"вечера", "ночи"} and 5 <= start_hour < 12)
+        ):
             start_meridiem = "вечера"
     start_hour, start_minute = _resolve(fields["start"], start_meridiem, daypart)
-    if (
-        fields["start_meridiem"]
-        and not end_meridiem
-        and daypart is None
-        and not _hour_minute(fields["end"])[2]
-    ):
+    if start_meridiem and not end_meridiem and daypart is None and not end_fixed:
         end_hour = min(
             (end_hour % 12, end_hour % 12 + 12),
             key=lambda hour: ((hour - start_hour) * 60 + end_minute - start_minute - 1) % 1440,
         )
+    if end_raw == 24 and (start_hour, start_minute) == (0, 0) and (end_hour, end_minute) == (0, 0):
+        end_hour, end_minute = 23, 59
     return f"between {_time(start_hour, start_minute)} and {_time(end_hour, end_minute)}"
 
 
@@ -1517,6 +1794,14 @@ def _alias(
     day_context: bool,
     has_other_day: bool,
 ) -> str | None:
+    if fields["night_today"]:
+        return "last night"
+    if fields["night_to"]:
+        to_wd = _WEEKDAY_KEYS[_norm(fields["night_to"])]
+        prev_wd = _WEEKDAY_NAMES[(_WEEKDAY_ORDER[to_wd] - 1) % 7]
+        if fields["night_from"] and _WEEKDAY_KEYS[_norm(fields["night_from"])] != prev_wd:
+            return "invalid_local_date"
+        return f"overnight_{prev_wd}"
     if fields["last_day"]:
         last_month = _MONTH_KEYS[_norm(fields["last_month"])]
         first_month = _MONTH_KEYS[_norm(fields["first_month"] or fields["last_month"])]
@@ -1526,7 +1811,7 @@ def _alias(
             first_year = str(int(last_year) - turn)
         elif first_year and not last_year:
             last_year = str(int(first_year) + turn)
-        first_day, last_day = int(fields["first_day"]), int(fields["last_day"])
+        first_day, last_day = _day_int(fields["first_day"]), _day_int(fields["last_day"])
         try:
             date(int(first_year or 2000), _MONTH_NUMBERS[first_month], first_day)
             date(int(last_year or 2000), _MONTH_NUMBERS[last_month], last_day)
@@ -1536,27 +1821,29 @@ def _alias(
         y2 = f" {last_year}" if last_year else ""
         return f"from {first_day} {first_month}{y1} to {last_day} {last_month}{y2}"
     if _dotted_range_as_clocks(fields, day_context):
-        return _clock_range(
-            {
-                "start": fields["first_dot"],
-                "end": fields["last_dot"],
-                "start_meridiem": None,
-                "end_meridiem": None,
-            },
-            daypart,
-        )
+        return _clock_range({"start": fields["first_dot"], "end": fields["last_dot"]}, daypart)
     if fields["last_dot"]:
         try:
             first, last = _dot_date(fields["first_dot"]), _dot_date(fields["last_dot"])
         except ValueError:
             return "invalid_local_date"
         return f"from {first} to {last}"
+    if fields["ord_first"]:
+        return f"from @dom{int(fields['ord_first'])} to @dom{int(fields['ord_last'])}"
     if fields["first_wd"]:
         first = _WEEKDAY_KEYS[_norm(fields["first_wd"])]
         last = _WEEKDAY_KEYS[_norm(fields["last_wd"])]
         return f"from {first} to {last}"
     if fields["start"]:
         return _clock_range(fields, daypart)
+    if fields["bare_start"] or fields["bare_mstart"]:
+        return _clock_range(
+            {
+                "start": fields["bare_start"] or fields["bare_mstart"],
+                "end": fields["bare_end"] or fields["bare_mend"],
+            },
+            daypart,
+        )
     if fields["ago_unit"]:
         quantity, plural = _quantity(fields["ago"])
         return f"{quantity}{_units(fields['ago_unit'], plural)} ago"
@@ -1573,22 +1860,30 @@ def _alias(
     if fields["for_unit"]:
         quantity, plural = _quantity(fields["for_qty"])
         return f"last {quantity}{_units(fields['for_unit'], plural)}"
+    if fields["for_bare"]:
+        return f"last 1 {_units(fields['for_bare'], False)}"
     if fields["iso_date"]:
         cutoff = _DATE_CUTOFF_KEYS[_norm(fields["iso_bound"])]
         return f"@{cutoff} {fields['iso_date']}"
     if fields["month_name"]:
         year = f" {fields['date_year']}" if fields["date_year"] else ""
-        day = f"{int(fields['month_day'])} {_MONTH_KEYS[_norm(fields['month_name'])]}{year}"
+        day = f"{_day_int(fields['month_day'])} {_MONTH_KEYS[_norm(fields['month_name'])]}{year}"
         cutoff = _DATE_CUTOFF_KEYS.get(_norm(fields["date_bound"] or ""))
+        return f"@{cutoff} {day}" if cutoff else f"on {day}"
+    if fields["ord_day"]:
+        day = f"@dom{int(fields['ord_day'])}"
+        cutoff = _DATE_CUTOFF_KEYS.get(_norm(fields["ord_bound"] or ""))
         return f"@{cutoff} {day}" if cutoff else f"on {day}"
     if fields["span_month"]:
         year = f" {fields['span_year']}" if fields["span_year"] else ""
         return f"in {_MONTH_KEYS[_norm(fields['span_month'])]}{year}"
     if fields["since_daypart"]:
-        return f"since {_DAYPART_SINCE_KEYS[_norm(fields['since_daypart'])]}"
+        return _DAYPART_SINCE_KEYS[_norm(fields["since_daypart"])]
     if fields["bound_day"]:
         cutoff = _DATE_CUTOFF_KEYS[_norm(fields["day_bound"])]
         return f"@{cutoff} {_DAY_CUTOFF_KEYS[_norm(fields['bound_day'])]}"
+    if fields["lunch"]:
+        return "between 12:00 and 14:00"
     if fields["bound"]:
         if dotted_date := _dotted_bound_as_date(fields, day_context):
             return dotted_date
@@ -1598,12 +1893,6 @@ def _alias(
             clock, meridiem = "23:59", None
         return f"{bound} {_time(*_resolve(clock, meridiem, daypart))}"
     if fields["sep"]:
-        if (
-            fields["sep"] == "-"
-            and not (fields["year"] or fields["dmy_bound"])
-            and _QUANTITY_FOLLOWER.match(query, match.end())
-        ):
-            return None
         before = query[max(0, match.start() - 4) : match.start()]
         if fields["sep"] == "/" and before in {"on ", " on "}:
             return None
@@ -1631,20 +1920,54 @@ def _alias(
 
 
 def _aliases(query: str) -> Iterator[tuple[re.Match[str], str]]:
-    found = [(match, match.groupdict()) for match in _TEMPORAL_PATTERN.finditer(query)]
-    day_context = any(_has_day_anchor(fields) or _daypart(fields) for _, fields in found)
-    has_other_day = any(_has_day_anchor(fields) for _, fields in found)
-    clocks = [_is_clock(fields, day_context) for _, fields in found]
+    raw_found = [(match, match.groupdict()) for match in _TEMPORAL_PATTERN.finditer(query)]
+    kept_starts: set[int] = set()
+    entries: list[tuple[re.Match[str], dict[str, str | None], bool]] = []
+    for match, fields in reversed(raw_found):
+        if not _valid_bare_ordinal(fields):
+            continue
+        if _is_bare_candidate(fields):
+            followed = (
+                match.end() == len(query)
+                or (match.end() + 1) in kept_starts
+                or _TRAILING_TEMPORAL_OR_PUNCT.match(query, match.end()) is not None
+            )
+            punct_only = not followed
+            if not punct_only:
+                kept_starts.add(match.start())
+            entries.append((match, fields, punct_only))
+        else:
+            if (
+                fields["sep"] == "-"
+                and not (fields["year"] or fields["dmy_bound"])
+                and _QUANTITY_FOLLOWER.match(query, match.end())
+            ):
+                continue
+            kept_starts.add(match.start())
+            entries.append((match, fields, False))
+    entries.reverse()
+    unconditional = [fields for _, fields, punct_only in entries if not punct_only]
+    day_context = any(_has_day_anchor(fields) or _daypart(fields) for fields in unconditional)
+    has_other_day = any(_has_day_anchor(fields) for fields in unconditional)
+    unconditional_clocks = any(_is_clock(fields, day_context) for fields in unconditional)
+    any_clocks = unconditional_clocks or any(
+        _is_clock(fields, day_context) for _, fields, punct_only in entries if punct_only
+    )
     daypart = None
-    if any(clocks):
-        parts = [part for _, fields in found if (part := _daypart(fields))]
-        if len(parts) > 1:
+    if any_clocks:
+        parts = [part for fields in unconditional if (part := _daypart(fields))]
+        if len(parts) > 1 and unconditional_clocks:
             raise ValueError("The search contains conflicting daypart qualifiers")
-        daypart = next(iter(parts), None)
-    for match, fields in found:
-        alias = _alias(query, match, fields, daypart, day_context, has_other_day)
+        daypart = parts[0] if len(parts) == 1 else None
+    for match, fields, punct_only in entries:
+        try:
+            alias = _alias(query, match, fields, daypart, day_context, has_other_day)
+        except ValueError:
+            if punct_only:
+                continue
+            raise
         if alias is not None:
-            yield match, alias
+            yield match, f"@punct {alias}" if punct_only else alias
 
 
 def temporal_aliases(query: str) -> Iterator[tuple[int, int, str]]:
@@ -1711,6 +2034,16 @@ _PLACE_WORD_KEYS = (
     "windows",
     "barriers",
     "mailboxes",
+    "roofs",
+    "balconies",
+    "sidewalks",
+    "lawns",
+    "greenhouses",
+    "sheds",
+    "bathhouses",
+    "gazebos",
+    "wells",
+    "pools",
 )
 _PLACE_WORDS = frozenset(
     _norm(form) for key in _PLACE_WORD_KEYS for form in _OBJECTS[key].split("|")
@@ -1773,11 +2106,16 @@ def is_proper_name(match: re.Match[str]) -> bool:
     return not (len(words) == 2 and first in _DESCRIBED_WORDS and second not in _PLACE_WORDS)
 
 
+_PUNCT_TRAIL = (",", ";", ".", "!", "?", ":", ")", "]", "}")
+
+
 def detect_temporal(query: str) -> bool:
     # Latin-only queries must never select Russian.
     if not _CYRILLIC.search(query):
         return False
-    normalized = " ".join(token.strip(",.!?;:()[]{}").lower() for token in query.split())
+    raw_tokens = query.split()
+    norm_tokens = [token.strip(",.!?;:()[]{}").lower() for token in raw_tokens]
+    normalized = " ".join(norm_tokens)
     try:
         found = list(_aliases(normalized))
     except ValueError:
@@ -1785,6 +2123,10 @@ def detect_temporal(query: str) -> bool:
         return True
     return any(
         alias not in {match[0], "invalid_local_date"}
+        and (
+            not alias.startswith("@punct ")
+            or raw_tokens[normalized[: match.end()].count(" ")].endswith(_PUNCT_TRAIL)
+        )
         for match, alias in found
     )
 

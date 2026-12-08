@@ -131,6 +131,12 @@ _SPAN_PHRASES: tuple[tuple[str, ...], ...] = (
     ("earlier", "today"),
     ("weekend",),
 )
+_LOCALIZED_SPAN_PHRASES: tuple[tuple[str, ...], ...] = (
+    *_SPAN_PHRASES,
+    ("recent_overnight",),
+    ("this_month",),
+    *((f"overnight_{day}",) for day in _WEEKDAYS),
+)
 _SPAN_PREPS = frozenset({"during", "over", "on", "in"})
 _ROLLING_PREPS = frozenset({"in", "over", "during", "for", "within"})
 _DAY_RANGE_CONNECTORS = frozenset({"through", "thru", "to", "and"})
@@ -203,10 +209,14 @@ def _localized_tokens(
         offset += 1
 
     source = " ".join(token.norm for token in original)
-    aliases = {
-        starts[lo]: (ends[hi], replacement)
-        for lo, hi, replacement in language.temporal_aliases(source)
-    }
+    aliases: dict[int, tuple[int, str]] = {}
+    for lo, hi, replacement in language.temporal_aliases(source):
+        end = ends[hi]
+        if replacement.startswith("@punct "):
+            if not original[end - 1].raw.endswith(_CLAUSE_BREAK_TRAIL):
+                continue
+            replacement = replacement.removeprefix("@punct ")
+        aliases[starts[lo]] = (end, replacement)
     tokens: list[_Token] = []
     sources: list[range] = []
     i = 0
@@ -452,6 +462,8 @@ def _parse_day_at(
     blocked: list[bool],
     idx: int,
     today: datetime,
+    *,
+    localized: bool = False,
 ) -> tuple[datetime, str, int, int | None] | None:
     """Parse a single day expression at ``idx`` -> ``(day_midnight, tag, end_idx, bare_wd)``."""
     if not _span_free(blocked, idx, idx + 1):
@@ -462,6 +474,17 @@ def _parse_day_at(
         return today, "today", idx + 1, None
     if norm == "yesterday":
         return today - timedelta(days=1), "yesterday", idx + 1, None
+    if localized and norm.startswith("@dom") and _is_digits(norm[4:], 1, 2):
+        d_num = int(norm[4:])
+        if 1 <= d_num <= 31:
+            year, month = today.year, today.month
+            if d_num > today.day:
+                year, month = (year - 1, 12) if month == 1 else (year, month - 1)
+            for _ in range(12):
+                if d_num <= calendar.monthrange(year, month)[1]:
+                    day = datetime(year, month, d_num, tzinfo=today.tzinfo)
+                    return day, day.date().isoformat(), idx + 1, None
+                year, month = (year - 1, 12) if month == 1 else (year, month - 1)
 
     # Optional weekday modifier + full weekday name ("last tuesday", "this past monday", "friday").
     for mod in _WEEKDAY_MODS:
@@ -603,7 +626,7 @@ def _overnight_clock_bound(
 def _match_calendar_span(
     tokens: list[_Token], blocked: list[bool], *, localized: bool
 ) -> tuple[int, int, str] | None:
-    phrases = (*_SPAN_PHRASES, ("recent_overnight",)) if localized else _SPAN_PHRASES
+    phrases = _LOCALIZED_SPAN_PHRASES if localized else _SPAN_PHRASES
     for i in range(len(tokens)):
         if blocked[i]:
             continue
@@ -646,14 +669,14 @@ def _match_rolling_duration(
 
 
 def _match_day_range(
-    tokens: list[_Token], blocked: list[bool], today: datetime
+    tokens: list[_Token], blocked: list[bool], today: datetime, *, localized: bool = False
 ) -> tuple[int, int, datetime, str, datetime, str, int | None] | None:
     """Match ``[from|between] <day1> (through|thru|to|and) <day2>``."""
     for i in range(len(tokens)):
         if blocked[i]:
             continue
         pos = i + 1 if tokens[i].norm in {"from", "between"} else i
-        d1_res = _parse_day_at(tokens, blocked, pos, today)
+        d1_res = _parse_day_at(tokens, blocked, pos, today, localized=localized)
         if d1_res is None:
             continue
         d1, t1, after_d1, _ = d1_res
@@ -662,7 +685,7 @@ def _match_day_range(
             and tokens[after_d1].norm in _DAY_RANGE_CONNECTORS
         ):
             continue
-        d2_res = _parse_day_at(tokens, blocked, after_d1 + 1, today)
+        d2_res = _parse_day_at(tokens, blocked, after_d1 + 1, today, localized=localized)
         if d2_res is None:
             continue
         d2, t2, end_idx, bare_wd2 = d2_res
@@ -784,14 +807,14 @@ def _match_month_only(
 
 
 def _match_single_day(
-    tokens: list[_Token], blocked: list[bool], today: datetime
+    tokens: list[_Token], blocked: list[bool], today: datetime, *, localized: bool = False
 ) -> tuple[int, int, datetime, str] | None:
     """Match ``[on|from|since|during] <day>``."""
     for i in range(len(tokens)):
         if blocked[i]:
             continue
         pos = i + 1 if tokens[i].norm in _SINGLE_DAY_PREPS else i
-        parsed = _parse_day_at(tokens, blocked, pos, today)
+        parsed = _parse_day_at(tokens, blocked, pos, today, localized=localized)
         if parsed is not None:
             day, tag, end_idx, _ = parsed
             return i, end_idx, day, tag
@@ -803,7 +826,7 @@ def _match_day_cutoff(
 ) -> tuple[int, int, datetime, str, str] | None:
     for i, token in enumerate(tokens):
         if not blocked[i] and (cutoff := _DATE_CUTOFFS.get(token.norm)):
-            if parsed := _parse_day_at(tokens, blocked, i + 1, today):
+            if parsed := _parse_day_at(tokens, blocked, i + 1, today, localized=True):
                 day, tag, hi, _ = parsed
                 return i, hi, day, tag, cutoff
     return None
@@ -939,10 +962,17 @@ def parse_time_window(
     if span := _match_calendar_span(tokens, blocked, localized=language is not None):
         lo, hi, raw_span = span
         monday = today - timedelta(days=today.weekday())
-        if raw_span in {"last night", "recent_overnight"}:
-            night = today
-            if raw_span == "recent_overnight" and now.hour >= 18:
-                night += timedelta(days=1)
+        if raw_span in {"last night", "recent_overnight"} or raw_span.startswith("overnight_"):
+            if raw_span.startswith("overnight_"):
+                target_wd = _WEEKDAYS[raw_span.removeprefix("overnight_")]
+                delta = (today.weekday() - target_wd) % 7
+                if delta == 0 and now.hour < 18:
+                    delta = 7
+                night = today - timedelta(days=delta - 1)
+            else:
+                night = today
+                if raw_span == "recent_overnight" and now.hour >= 18:
+                    night += timedelta(days=1)
             start, end = night - timedelta(hours=6), night + timedelta(hours=6)
             if language is not None:
                 end = min(_wall_as_utc(end, end=True), now.astimezone(UTC))
@@ -958,6 +988,8 @@ def parse_time_window(
             tag = raw_span.replace(" ", "_")
         elif raw_span in {"last week", "past week"}:
             start, end, tag = monday - timedelta(days=7), monday, "last_week"
+        elif raw_span == "this_month":
+            start, end, tag = today.replace(day=1), now, "this_month"
         else:
             start, end, tag = monday, now, "this_week"
         mark_consumed(lo, hi)
@@ -994,7 +1026,7 @@ def parse_time_window(
             mark_consumed(lo, hi)
 
     # 3. Multi-day ranges ("Monday through Wednesday", "from Nov 28 to Dec 1")
-    elif day_range := _match_day_range(tokens, blocked, today):
+    elif day_range := _match_day_range(tokens, blocked, today, localized=localized):
         lo, hi, d1, t1, d2, t2, bare_wd2 = day_range
         if d2 < d1:
             if bare_wd2 is not None:
@@ -1120,7 +1152,7 @@ def parse_time_window(
                 tag = f"{day_tag}_{mode}"
                 clock_applied = True
                 mark_consumed(lo, hi)
-            elif single_day := _match_single_day(tokens, blocked, today):
+            elif single_day := _match_single_day(tokens, blocked, today, localized=localized):
                 lo, hi, anchor_day, day_tag = single_day
                 has_day_anchor = True
                 mark_consumed(lo, hi)

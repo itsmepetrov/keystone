@@ -17,7 +17,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .languages import SearchLanguage, protected_spans
+from .languages import (
+    CLAUSE_BREAK_TRAIL,
+    SearchLanguage,
+    protected_spans,
+    resolve_punct_alias,
+)
 
 _WORD_NUMBERS: dict[str, int] = {
     "a": 1,
@@ -155,7 +160,6 @@ _WEEKDAY_MODS: tuple[tuple[str, ...], ...] = (
 
 _LEAD_PUNCT = '([{"\''
 _TRAIL_PUNCT = ')]}"\',.!?;:'
-_CLAUSE_BREAK_TRAIL = (",", ";", ".", "!", "?", ":", ")", "]", "}")
 _CLAUSE_BREAK_LEAD = ("(", "[", "{", '"', "'")
 _POSSESSIVE_SUFFIXES = ("'s", "\u2019s")
 _POSSESSIVE_TEMPORAL_WORDS = frozenset(
@@ -212,11 +216,10 @@ def _localized_tokens(
     aliases: dict[int, tuple[int, str]] = {}
     for lo, hi, replacement in language.temporal_aliases(source):
         end = ends[hi]
-        if replacement.startswith("@punct "):
-            if not original[end - 1].raw.endswith(_CLAUSE_BREAK_TRAIL):
-                continue
-            replacement = replacement.removeprefix("@punct ")
-        aliases[starts[lo]] = (end, replacement)
+        resolved = resolve_punct_alias(replacement, original[end - 1].raw)
+        if resolved is None:
+            continue
+        aliases[starts[lo]] = (end, resolved)
     tokens: list[_Token] = []
     sources: list[range] = []
     i = 0
@@ -257,14 +260,14 @@ def _mark_protected(tokens: list[_Token]) -> list[bool]:
     n = len(tokens)
     for i, tok in enumerate(tokens):
         followers = _PROTECTED_COMPOUNDS.get(tok.norm)
-        if not followers or tok.raw.endswith(_CLAUSE_BREAK_TRAIL):
+        if not followers or tok.raw.endswith(CLAUSE_BREAK_TRAIL):
             continue
         for seq in followers:
             end = i + 1 + len(seq)
             if end > n:
                 continue
             if all(tokens[i + 1 + j].norm == seq[j] for j in range(len(seq))) and not any(
-                tokens[k].raw.endswith(_CLAUSE_BREAK_TRAIL) for k in range(i, end - 1)
+                tokens[k].raw.endswith(CLAUSE_BREAK_TRAIL) for k in range(i, end - 1)
             ) and not any(
                 tokens[k].raw.startswith(_CLAUSE_BREAK_LEAD) for k in range(i + 1, end)
             ):
@@ -309,8 +312,12 @@ def _parse_hm_parts(core: str, *, max_hour: int, min_hour: int) -> tuple[int, in
     return (h, 0) if min_hour <= h <= max_hour else None
 
 
-def _parse_single_clock(norm: str, *, allow_bare: bool = False) -> tuple[int, int, str | None] | None:
+def _parse_single_clock(
+    norm: str, *, allow_bare: bool = False, allow_end_of_day: bool = False
+) -> tuple[int, int, str | None] | None:
     """Parse a single normalized clock token into ``(hour, minute, meridiem)``."""
+    if allow_end_of_day and norm == "@24:00":
+        return 24, 0, None
     if norm in {"noon", "midday"}:
         return 12, 0, "pm"
     if norm == "midnight":
@@ -338,6 +345,7 @@ def _parse_clock_with_opt_meridiem(
     mer_idx: int,
     *,
     allow_bare: bool = False,
+    allow_end_of_day: bool = False,
 ) -> tuple[int, int, str | None, int] | None:
     """Parse ``core_norm`` plus an optional trailing ``am``/``pm`` token at ``mer_idx``."""
     if _span_free(blocked, mer_idx, mer_idx + 1):
@@ -346,7 +354,9 @@ def _parse_clock_with_opt_meridiem(
             hm = _parse_hm_parts(core_norm, max_hour=12, min_hour=1)
             if hm is not None:
                 return hm[0] % 12 + (12 if nxt_mer == "pm" else 0), hm[1], nxt_mer, mer_idx + 1
-    parsed = _parse_single_clock(core_norm, allow_bare=allow_bare)
+    parsed = _parse_single_clock(
+        core_norm, allow_bare=allow_bare, allow_end_of_day=allow_end_of_day
+    )
     if parsed is None:
         return None
     return parsed[0], parsed[1], parsed[2], mer_idx
@@ -358,12 +368,18 @@ def _parse_clock_at(
     idx: int,
     *,
     allow_bare: bool = False,
+    allow_end_of_day: bool = False,
 ) -> tuple[int, int, str | None, int] | None:
     """Parse a clock expression at ``idx`` -> ``(hour, minute, meridiem, end_idx)``."""
     if not _span_free(blocked, idx, idx + 1):
         return None
     return _parse_clock_with_opt_meridiem(
-        tokens[idx].norm, tokens, blocked, idx + 1, allow_bare=allow_bare
+        tokens[idx].norm,
+        tokens,
+        blocked,
+        idx + 1,
+        allow_bare=allow_bare,
+        allow_end_of_day=allow_end_of_day,
     )
 
 
@@ -457,6 +473,43 @@ def _shift_months(dt: datetime, delta_months: int) -> datetime:
     return dt.replace(year=year, month=month, day=day)
 
 
+def _prev_month(year: int, month: int) -> tuple[int, int]:
+    return (year - 1, 12) if month == 1 else (year, month - 1)
+
+
+def _parse_dom_token(norm: str) -> int | None:
+    if norm.startswith("@dom") and _is_digits(norm[4:], 1, 2):
+        d_num = int(norm[4:])
+        if 1 <= d_num <= 31:
+            return d_num
+    return None
+
+
+def _resolve_dom_range(
+    start_day: int, end_day: int, today: datetime
+) -> tuple[datetime, datetime] | None:
+    """Resolve bare day-of-month bounds anchored to the most recent valid end <= today."""
+    year, month = today.year, today.month
+    if end_day > today.day:
+        year, month = _prev_month(year, month)
+    for _ in range(12):
+        start_year, start_month = (
+            (year, month) if start_day <= end_day else _prev_month(year, month)
+        )
+        if start_year < 1:
+            return None
+        if (
+            end_day <= calendar.monthrange(year, month)[1]
+            and start_day <= calendar.monthrange(start_year, start_month)[1]
+        ):
+            return (
+                datetime(start_year, start_month, start_day, tzinfo=today.tzinfo),
+                datetime(year, month, end_day, tzinfo=today.tzinfo),
+            )
+        year, month = _prev_month(year, month)
+    return None
+
+
 def _parse_day_at(
     tokens: list[_Token],
     blocked: list[bool],
@@ -474,17 +527,10 @@ def _parse_day_at(
         return today, "today", idx + 1, None
     if norm == "yesterday":
         return today - timedelta(days=1), "yesterday", idx + 1, None
-    if localized and norm.startswith("@dom") and _is_digits(norm[4:], 1, 2):
-        d_num = int(norm[4:])
-        if 1 <= d_num <= 31:
-            year, month = today.year, today.month
-            if d_num > today.day:
-                year, month = (year - 1, 12) if month == 1 else (year, month - 1)
-            for _ in range(12):
-                if d_num <= calendar.monthrange(year, month)[1]:
-                    day = datetime(year, month, d_num, tzinfo=today.tzinfo)
-                    return day, day.date().isoformat(), idx + 1, None
-                year, month = (year - 1, 12) if month == 1 else (year, month - 1)
+    if localized and (d_num := _parse_dom_token(norm)) is not None:
+        if (resolved := _resolve_dom_range(d_num, d_num, today)) is not None:
+            day = resolved[0]
+            return day, day.date().isoformat(), idx + 1, None
 
     # Optional weekday modifier + full weekday name ("last tuesday", "this past monday", "friday").
     for mod in _WEEKDAY_MODS:
@@ -561,6 +607,8 @@ def _parse_day_at(
 
 
 def _clock_on(day: datetime, hour: int, minute: int) -> datetime:
+    if hour == 24 and minute == 0:
+        return day.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
     return day.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
 def _clock_range_on(
@@ -676,6 +724,18 @@ def _match_day_range(
         if blocked[i]:
             continue
         pos = i + 1 if tokens[i].norm in {"from", "between"} else i
+        if (
+            localized
+            and _span_free(blocked, pos, pos + 3)
+            and tokens[pos + 1].norm in _DAY_RANGE_CONNECTORS
+            and (dom1 := _parse_dom_token(tokens[pos].norm)) is not None
+            and (dom2 := _parse_dom_token(tokens[pos + 2].norm)) is not None
+        ):
+            resolved = _resolve_dom_range(dom1, dom2, today)
+            if resolved is not None:
+                d1, d2 = resolved
+                return i, pos + 3, d1, d1.date().isoformat(), d2, d2.date().isoformat(), None
+            continue
         d1_res = _parse_day_at(tokens, blocked, pos, today, localized=localized)
         if d1_res is None:
             continue
@@ -706,7 +766,7 @@ def _resolve_clock_range_hours(
 
 
 def _match_clock_range(
-    tokens: list[_Token], blocked: list[bool]
+    tokens: list[_Token], blocked: list[bool], *, localized: bool = False
 ) -> tuple[int, int, int, int, int, int] | None:
     """Match ``(between|from) <clock_start> (and|to|through|thru|-) <clock_end>``."""
     for i in range(len(tokens)):
@@ -733,7 +793,9 @@ def _match_clock_range(
             and tokens[after_c1].norm in _CLOCK_RANGE_CONNECTORS
         ):
             continue
-        c2 = _parse_clock_at(tokens, blocked, after_c1 + 1, allow_bare=False)
+        c2 = _parse_clock_at(
+            tokens, blocked, after_c1 + 1, allow_bare=False, allow_end_of_day=localized
+        )
         if c2 is None:
             continue
         eh, em, end_mer, end_idx = c2
@@ -743,13 +805,19 @@ def _match_clock_range(
 
 
 def _match_clock_bound(
-    tokens: list[_Token], blocked: list[bool]
+    tokens: list[_Token], blocked: list[bool], *, localized: bool = False
 ) -> tuple[int, int, str, int, int] | None:
     """Match ``(since|after|before|until|till|around|at) <clock>``."""
     for i in range(len(tokens)):
         if blocked[i] or tokens[i].norm not in _CLOCK_BOUNDS:
             continue
-        c = _parse_clock_at(tokens, blocked, i + 1, allow_bare=False)
+        c = _parse_clock_at(
+            tokens,
+            blocked,
+            i + 1,
+            allow_bare=False,
+            allow_end_of_day=localized and tokens[i].norm in {"before", "until", "till"},
+        )
         if c is not None:
             h, m, _, end_idx = c
             return i, end_idx, tokens[i].norm, h, m
@@ -994,11 +1062,11 @@ def parse_time_window(
             start, end, tag = monday, now, "this_week"
         mark_consumed(lo, hi)
         if language is not None and tag == "last_night":
-            if clock_range := _match_clock_range(tokens, blocked):
+            if clock_range := _match_clock_range(tokens, blocked, localized=True):
                 lo, hi, sh, sm, eh, em = clock_range
                 start, end = _overnight_clock_range(start, end, sh, sm, eh, em)
                 mark_consumed(lo, hi)
-            elif clock_bound := _match_clock_bound(tokens, blocked):
+            elif clock_bound := _match_clock_bound(tokens, blocked, localized=True):
                 lo, hi, mode, hour, minute = clock_bound
                 start, end = _overnight_clock_bound(start, end, mode, hour, minute)
                 mark_consumed(lo, hi)
@@ -1048,12 +1116,12 @@ def parse_time_window(
         # 4a. Extract explicit clock range or boundary first.
         clock_kind: str | None = None
         clock_spec: tuple[Any, ...] = ()
-        if cr := _match_clock_range(tokens, blocked):
+        if cr := _match_clock_range(tokens, blocked, localized=localized):
             lo, hi, sh, sm, eh, em = cr
             clock_kind = "range"
             clock_spec = (sh, sm, eh, em)
             mark_consumed(lo, hi)
-        elif cb := _match_clock_bound(tokens, blocked):
+        elif cb := _match_clock_bound(tokens, blocked, localized=localized):
             lo, hi, mode, h, m = cb
             clock_kind = "bound"
             clock_spec = (mode, h, m)
@@ -1183,7 +1251,7 @@ def parse_time_window(
                 mode, h, m = clock_spec
                 if localized and daypart_name is not None:
                     lo_h, hi_h = _DAYPARTS[daypart_name]
-                    if not lo_h <= h < hi_h:
+                    if not (lo_h <= h < hi_h or (h == 24 and m == 0 and hi_h == 24)):
                         raise ValueError("Explicit clock time conflicts with the daypart")
                 clock = _clock_on(anchor_day, h, m)
                 later_than_now = (

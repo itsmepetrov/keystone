@@ -868,6 +868,11 @@ def test_review_unmarked_profile_aliases_keep_existing_clock_and_date_behavior()
         ("red car yesterday", None),
         ("white van A123BC77", None),
         ("white van А123ВС77", None),
+        ("white van А123BC77", None),
+        ("white van A123ВС77", None),
+        ("white van А 123 BC 77", None),
+        ("autos avond", DUTCH),
+        ("Hunde avond", DUTCH),
     ],
 )
 def test_auto_selection_russian(query, expected):
@@ -880,6 +885,8 @@ def test_auto_selection_russian(query, expected):
         ("красная машина вчера", "red car", "12-02 00:00", "12-03 00:00"),
         ("red car вчера вечером", "red car", "12-02 18:00", "12-03 00:00"),
         ("кошка 03.12.2026", "cat", "12-03 00:00", "12-04 00:00"),
+        ("autos avond", "cars", "12-03 18:00", "12-04 00:00"),
+        ("Hunde avond", "dogs", "12-03 18:00", "12-04 00:00"),
     ],
 )
 async def test_auto_search_russian_pipeline(monkeypatch, query, visual, start, end):

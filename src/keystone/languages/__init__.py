@@ -23,6 +23,8 @@ class SearchLanguage:
     translate_visual: Callable[[str], str]
     # Extra lowercase words, or elisions ending in an apostrophe, that join a proper name.
     name_joiners: tuple[str, ...] = ()
+    # Step past a rejected leading word so a following multiword name stays protected.
+    split_leading_name: bool = False
 
 
 LANGUAGES = {
@@ -70,18 +72,23 @@ LANGUAGES = {
         ru.temporal_aliases,
         ru.strip_command,
         ru.translate_visual,
+        split_leading_name=True,
     ),
 }
 LANGUAGE_CODES = frozenset({"en", *LANGUAGES})
 
 # Common separated Dutch/French (SIV) and Russian registration forms.
+_RU_PLATE_CYR = "АВЕКМНОРСТУХ"
+_RU_PLATE_LAT = "ABEKMHOPCTYX"
+_RU_PLATE_CHAR = f"[{_RU_PLATE_CYR}{_RU_PLATE_LAT}]"
 _PLATE = "|".join(
     (
         r"(?<![\w-])(?=[a-z0-9-]*[a-z])(?=[a-z0-9-]*[0-9])"
         r"[a-z0-9]{1,3}-[a-z0-9]{1,3}-[a-z0-9]{1,3}(?![\w-])",
-        r"(?<![\w-])[АВЕКМНОРСТУХ] ?[0-9]{3} ?[АВЕКМНОРСТУХ]{2} ?[0-9]{2,3}(?![\w-]|[:.][0-9])",
-        r"(?<![\w-])[ABEKMHOPCTYX][0-9]{3}[ABEKMHOPCTYX]{2} ?[0-9]{2,3}(?![\w-]|[:.][0-9])",
-        r"(?<![\w-])(?-i:[ABEKMHOPCTYX] [0-9]{3} [ABEKMHOPCTYX]{2} [0-9]{2,3})(?![\w-]|[:.][0-9])",
+        rf"(?<![\w-]){_RU_PLATE_CHAR}[0-9]{{3}}{_RU_PLATE_CHAR}{{2}} ?[0-9]{{2,3}}(?![\w-]|[:.][0-9])",
+        rf"(?<![\w-])(?=[{_RU_PLATE_LAT}0-9 ]{{0,7}}[{_RU_PLATE_CYR}])"
+        rf"{_RU_PLATE_CHAR} ?[0-9]{{3}} ?{_RU_PLATE_CHAR}{{2}} ?[0-9]{{2,3}}(?![\w-]|[:.][0-9])",
+        rf"(?<![\w-])(?-i:[{_RU_PLATE_LAT}] [0-9]{{3}} [{_RU_PLATE_LAT}]{{2}} [0-9]{{2,3}})(?![\w-]|[:.][0-9])",
     )
 )
 _QUOTED = r""""[^"\n]+"|“[^”\n]+”|«[^»\n]+»|„[^“\n]+“|(?<!\w)'[^'\n]+'(?!\w)|‘[^’\n]+’"""
@@ -90,6 +97,7 @@ _TITLE_WORD = r"[A-ZÀ-ÖØ-ÞА-ЯЁ][\w’'-]*"
 _NAME_JOINERS = ("van", "de", "der", "den", "het", "ten", "of", "the", "and")
 # Inside a title name, only a joiner starts without a capital.
 _JOINER = re.compile(r"\s(?![A-ZÀ-ÖØ-ÞА-ЯЁ])\w+?(?:\s+|['’])")
+_LEAD_SPACE = re.compile(r"\s+")
 
 
 @cache
@@ -133,11 +141,26 @@ def protected_spans(
             elif language.name_joiners and (joiner := _JOINER.search(title[0])):
                 # A description can lead to a name after a joiner: "Voiture de Jean Tremblay".
                 resume = title.start() + joiner.end()
+            elif language.split_leading_name and (space := _LEAD_SPACE.search(title[0])):
+                # A capitalised leading word can precede a name: "Почтальон Иван Петров".
+                resume = title.start() + space.end()
         title = pattern.search(query, resume)
     yield from sorted([*literals, *titles], key=lambda match: match.start())
 
 
-_PUNCT_TRAIL = (",", ";", ".", "!", "?", ":", ")", "]", "}")
+CLAUSE_BREAK_TRAIL = (",", ";", ".", "!", "?", ":", ")", "]", "}")
+
+
+def resolve_punct_alias(alias: str, raw_token: str) -> str | None:
+    """Resolve a ``@punct`` alias against its trailing raw token, or pass other aliases through."""
+    if not alias.startswith("@punct "):
+        return alias
+    if not raw_token.endswith(CLAUSE_BREAK_TRAIL):
+        return None
+    alias = alias.removeprefix("@punct ")
+    if alias.startswith("@error "):
+        raise ValueError(alias.removeprefix("@error "))
+    return alias
 
 
 def _evidence(profile: SearchLanguage, probe: str, *, visual_only: bool = False) -> int:
@@ -148,19 +171,15 @@ def _evidence(profile: SearchLanguage, probe: str, *, visual_only: bool = False)
     score = sum(len(word) for word in norm_tokens if profile.is_visual_term(word))
     if visual_only:
         return score
+    temporal_score = 0
     try:
-        aliases = list(profile.temporal_aliases(normalized))
+        for start, end, alias in profile.temporal_aliases(normalized):
+            resolved = resolve_punct_alias(alias, raw_tokens[normalized[:end].count(" ")])
+            if resolved is not None and resolved not in {normalized[start:end], "invalid_local_date"}:
+                temporal_score += end - start
     except ValueError:
         return score
-    return score + sum(
-        end - start
-        for start, end, alias in aliases
-        if alias not in {normalized[start:end], "invalid_local_date"}
-        and (
-            not alias.startswith("@punct ")
-            or raw_tokens[normalized[:end].count(" ")].endswith(_PUNCT_TRAIL)
-        )
-    )
+    return score + temporal_score
 
 
 def select_language(
@@ -175,8 +194,8 @@ def select_language(
     if configured != "auto":
         return LANGUAGES.get(configured)
     # Several profiles can claim shared words or dates ("5 oktober", "2-3-2026"); the one that
-    # reads more of the query wins. On equal evidence, a profile that recognises the description
-    # beats one that only reads the time; otherwise the first registered one wins.
+    # reads more of the query wins. On equal evidence, a profile that recognises both the time
+    # and the description beats one that only reads one; otherwise the first registered one wins.
     best, best_score = None, (-1, False)
     for profile in LANGUAGES.values():
         parts = []
@@ -189,8 +208,9 @@ def select_language(
         probe = "".join(parts)
         command_hint = profile.strip_command(command_source) != command_source
         visual = profile.detect_visual(probe, command_hint)
-        if visual or (not visual_only and profile.detect_temporal(probe)):
-            score = (_evidence(profile, probe, visual_only=visual_only), visual)
+        temporal = not visual_only and profile.detect_temporal(probe)
+        if visual or temporal:
+            score = (_evidence(profile, probe, visual_only=visual_only), temporal and visual)
             if score > best_score:
                 best, best_score = profile, score
     return best or LANGUAGES.get(default)

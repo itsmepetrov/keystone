@@ -136,6 +136,7 @@ _GENITIVE_SINGULAR: dict[str, str] = {
     "женщины": "woman",
     "девушки": "woman",
     "девочки": "girl",
+    "машины скорой помощи": "ambulance",
     "машины": "car",
     "тачки": "car",
     "легковушки": "car",
@@ -169,6 +170,7 @@ _GENITIVE_SINGULAR: dict[str, str] = {
     "беседки": "gazebo",
     "номера": "license plate",
     "госномера": "license plate",
+    "доставки еды": "food delivery",
     "доставки": "delivery",
     "соседки": "neighbor",
     "куртки": "jacket",
@@ -266,9 +268,9 @@ _OBJECTS = {
     "fire truck": _FIRE_TRUCK_SG + "|пожарная|пожарную|пожарной",
     "fire trucks": _FIRE_TRUCK_PL,
     "ambulance": "скорая помощь|скорой помощи|скорую помощь|скорой помощью"
-    "|машина скорой помощи|машину скорой помощи|машины скорой помощи|машине скорой помощи|машиной скорой помощи"
+    "|машина скорой помощи|машину скорой помощи|машине скорой помощи|машиной скорой помощи"
     "|скорая|скорую|скорой",
-    "ambulances": "машины скорой помощи|скорые|скорых",
+    "ambulances": "машины скорой помощи|машин скорой помощи|скорые|скорых",
     "snowplow truck": _SNOWPLOW_TRUCK_SG
     + "|снегоуборочная техника|снегоуборочной техники|снегоуборочную технику|снегоуборочной техникой",
     "snowplow trucks": _SNOWPLOW_TRUCK_PL,
@@ -913,7 +915,7 @@ _THIRD_DECL_SG = ("двери", "газели", "мыши")
 _GENITIVE_SG_PATTERN = re.compile(
     rf"(?<!{_VISUAL_TOKEN_CHARS})(?:"
     rf"(?P<prep>{_GENITIVE_PREPS})\s+(?P<mods>(?:{_COLOR_OR_MOD}\s+)*)"
-    rf"(?P<noun>{_alternatives(_GENITIVE_SINGULAR)})"
+    rf"(?P<noun>{_alternatives(_GENITIVE_SINGULAR, space=r'\s+')})"
     rf"|(?P<dprep>к|ко|в|во|на)\s+(?P<dmods>(?:{_COLOR_OR_MOD}\s+)*)"
     rf"(?P<dnoun>{_alternatives(_THIRD_DECL_SG)})"
     rf")(?!{_VISUAL_TOKEN_CHARS})",
@@ -1775,9 +1777,13 @@ def _clock_range(fields: dict[str, str | None], daypart: str | None) -> str:
             (end_hour % 12, end_hour % 12 + 12),
             key=lambda hour: ((hour - start_hour) * 60 + end_minute - start_minute - 1) % 1440,
         )
-    if end_raw == 24 and (start_hour, start_minute) == (0, 0) and (end_hour, end_minute) == (0, 0):
-        end_hour, end_minute = 23, 59
-    return f"between {_time(start_hour, start_minute)} and {_time(end_hour, end_minute)}"
+    end_text = (
+        "@24:00"
+        if (end_hour, end_minute) == (0, 0)
+        and (end_raw in {24, 12} or _norm(fields["end"]) in {"полночь", "полуночи"})
+        else _time(end_hour, end_minute)
+    )
+    return f"between {_time(start_hour, start_minute)} and {end_text}"
 
 
 def _qualified(alias: str) -> str:
@@ -1890,7 +1896,8 @@ def _alias(
         bound = _CLOCK_BOUND_KEYS[_norm(fields["bound"])]
         clock, meridiem = fields["clock"], fields["meridiem"]
         if bound in {"before", "until"} and _resolve(clock, meridiem) == (0, 0):
-            clock, meridiem = "23:59", None
+            _resolve(clock, meridiem, daypart, range_end=True)
+            return f"{bound} @24:00"
         return f"{bound} {_time(*_resolve(clock, meridiem, daypart))}"
     if fields["sep"]:
         before = query[max(0, match.start() - 4) : match.start()]
@@ -1953,17 +1960,25 @@ def _aliases(query: str) -> Iterator[tuple[re.Match[str], str]]:
     any_clocks = unconditional_clocks or any(
         _is_clock(fields, day_context) for _, fields, punct_only in entries if punct_only
     )
+    conflict_error: str | None = None
     daypart = None
     if any_clocks:
         parts = [part for fields in unconditional if (part := _daypart(fields))]
-        if len(parts) > 1 and unconditional_clocks:
-            raise ValueError("The search contains conflicting daypart qualifiers")
-        daypart = parts[0] if len(parts) == 1 else None
+        if len(parts) > 1:
+            if unconditional_clocks:
+                raise ValueError("The search contains conflicting daypart qualifiers")
+            conflict_error = "The search contains conflicting daypart qualifiers"
+        elif len(parts) == 1:
+            daypart = parts[0]
     for match, fields, punct_only in entries:
+        if punct_only and conflict_error and _is_clock(fields, day_context):
+            yield match, f"@punct @error {conflict_error}"
+            continue
         try:
             alias = _alias(query, match, fields, daypart, day_context, has_other_day)
-        except ValueError:
+        except ValueError as exc:
             if punct_only:
+                yield match, f"@punct @error {exc}"
                 continue
             raise
         if alias is not None:
@@ -2096,39 +2111,40 @@ def is_proper_name(match: re.Match[str]) -> bool:
         return False
     if not _VISUAL_PATTERN.sub("", phrase).strip():
         return False
+    # A name does not begin inside a multiword visual phrase ("Скорая Помощь Петрова").
+    start = match.start()
+    for known in _VISUAL_PATTERN.finditer(match.string, max(0, start - 40), match.end()):
+        if known.start() < start < known.end():
+            return False
     first, second = words[0], words[1]
     if (first in _COLOR_WORDS and second in _VEHICLE_WORDS) or (
         first in _VEHICLE_WORDS and second in _COLOR_WORDS
     ):
         return False
-    # A two-word Title Case phrase starting with an object word before an acronym/brand/name
-    # such as "Курьер СДЭК" or "Кот Барсик" is a description; places ("Улица Ленина") stay names.
-    return not (len(words) == 2 and first in _DESCRIBED_WORDS and second not in _PLACE_WORDS)
-
-
-_PUNCT_TRAIL = (",", ";", ".", "!", "?", ":", ")", "]", "}")
+    # A Title Case phrase starting with an object word before a brand/name
+    # such as "Курьер СДЭК", "Кот Барсик", or "Почтальон Иван Петров" is a
+    # description; places ("Улица Ленина") stay names.
+    return not (first in _DESCRIBED_WORDS and second not in _PLACE_WORDS)
 
 
 def detect_temporal(query: str) -> bool:
     # Latin-only queries must never select Russian.
     if not _CYRILLIC.search(query):
         return False
+    from . import resolve_punct_alias
+
     raw_tokens = query.split()
     norm_tokens = [token.strip(",.!?;:()[]{}").lower() for token in raw_tokens]
     normalized = " ".join(norm_tokens)
     try:
-        found = list(_aliases(normalized))
+        for match, alias in _aliases(normalized):
+            resolved = resolve_punct_alias(alias, raw_tokens[normalized[: match.end()].count(" ")])
+            if resolved is not None and resolved not in {match[0], "invalid_local_date"}:
+                return True
     except ValueError:
         # A contradictory Russian time is still Russian; parsing reports the conflict.
         return True
-    return any(
-        alias not in {match[0], "invalid_local_date"}
-        and (
-            not alias.startswith("@punct ")
-            or raw_tokens[normalized[: match.end()].count(" ")].endswith(_PUNCT_TRAIL)
-        )
-        for match, alias in found
-    )
+    return False
 
 
 def detect_visual(query: str, russian_command: bool = False) -> bool:

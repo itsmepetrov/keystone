@@ -146,6 +146,14 @@ def test_dictionary(query, expected):
         ("полицейская машина у шлагбаума", "police car at the barrier"),
         ("скорая помощь у подъезда", "ambulance at the entrance"),
         ("скорая во дворе", "ambulance in the yard"),
+        ("машина скорой помощи", "ambulance"),
+        ("машины скорой помощи", "ambulances"),
+        ("машину скорой помощи", "ambulance"),
+        ("нет машины скорой помощи", "no ambulance"),
+        ("нет белой машины скорой помощи", "no white ambulance"),
+        ("без машины скорой помощи", "without ambulance"),
+        ("нет машин скорой помощи", "no ambulances"),
+        ("нет доставки еды", "no food delivery"),
         ("пожарная машина на улице", "fire truck on the street"),
         ("мусоровоз за забором", "garbage truck behind the fence"),
         ("эвакуатор на парковке", "tow truck in the parking lot"),
@@ -317,12 +325,25 @@ def test_dictionary_vocabulary_and_makes(query, expected):
         ("белая Газель A123BC77", "white van A123BC77", ["A123BC77"]),
         ("белая Газель a123bc 777", "white van a123bc 777", ["a123bc 777"]),
         ("белая Газель A 123 BC 77", "white van A 123 BC 77", ["A 123 BC 77"]),
-        # Title Case descriptions still translate.
+        ("белая Газель А123BC77", "white van А123BC77", ["А123BC77"]),
+        ("белая Газель A123ВС77", "white van A123ВС77", ["A123ВС77"]),
+        ("белая Газель А 123 BC 77", "white van А 123 BC 77", ["А 123 BC 77"]),
+        ("белая Газель A 123 ВС 77", "white van A 123 ВС 77", ["A 123 ВС 77"]),
+        # Title Case descriptions still translate, keeping any following multiword name whole.
         ("Красная Машина", "red car", []),
         ("Белая Тойота", "white Toyota", []),
         ("Белая Tesla", "white Tesla", []),
         ("Полицейская Машина", "police car", []),
         ("Курьер Amazon", "delivery person Amazon", []),
+        ("Почтальон Иван Петров", "postman Иван Петров", ["Иван Петров"]),
+        ("почтальон Иван Петров", "postman Иван Петров", ["Иван Петров"]),
+        ("Почтальон Иван Белый", "postman Иван Белый", ["Иван Белый"]),
+        ("Почтальон Иван Сергеевич Петров", "postman Иван Сергеевич Петров", ["Иван Сергеевич Петров"]),
+        ("Иван Сергеевич Петров", "Иван Сергеевич Петров", ["Иван Сергеевич Петров"]),
+        ("Иван Иванович Петров", "Иван Иванович Петров", ["Иван Иванович Петров"]),
+        ("Скорая Помощь Иван Петров", "ambulance Иван Петров", ["Иван Петров"]),
+        ("Скорая Помощь Петрова", "ambulance Петрова", []),
+        ("Курьер Яндекс Еда", "delivery person Яндекс Еда", ["Яндекс Еда"]),
     ],
 )
 def test_names_quotes_and_plates(query, expected, spans):
@@ -435,8 +456,15 @@ def test_dictionary_protects_vehicle_nicknames_case_insensitively():
         ("с 14:00", "12-03 14:00", "12-03 17:00"),
         ("после 22:00", "12-03 22:00", "12-04 00:00"),
         ("до 9:00", "12-03 00:00", "12-03 09:00"),
-        ("до полуночи", "12-03 00:00", "12-03 23:59"),
-        ("вчера до полуночи", "12-02 00:00", "12-02 23:59"),
+        ("до полуночи", "12-03 00:00", "12-04 00:00"),
+        ("сегодня до полуночи", "12-03 00:00", "12-04 00:00"),
+        ("вчера до полуночи", "12-02 00:00", "12-03 00:00"),
+        ("вчера вечером до полуночи", "12-02 00:00", "12-03 00:00"),
+        ("прошлой ночью до полуночи", "12-02 18:00", "12-03 00:00"),
+        ("вчера с 00:00 до 24:00", "12-02 00:00", "12-03 00:00"),
+        ("вчера с 00:00 до полуночи", "12-02 00:00", "12-03 00:00"),
+        ("вчера с 0 до 24", "12-02 00:00", "12-03 00:00"),
+        ("вчера с 22:00 до 24:00", "12-02 22:00", "12-03 00:00"),
         # Clock ranges and daypart-shifted clocks.
         ("с 14:00 до 16:00", "12-03 14:00", "12-03 16:00"),
         ("с 14 до 16 часов", "12-03 14:00", "12-03 16:00"),
@@ -483,6 +511,12 @@ def test_dictionary_protects_vehicle_nicknames_case_insensitively():
         ("с 2 по 5 марта", "03-02 00:00", "03-06 00:00"),
         ("с 1-го по 3-е декабря", "12-01 00:00", "12-03 17:00"),
         ("с 1-го по 3-е", "12-01 00:00", "12-03 17:00"),
+        ("с 1-го по 5-е числа", "11-01 00:00", "11-06 00:00"),
+        ("с 2-го по 30-е", "11-02 00:00", "12-01 00:00"),
+        ("с 28-го по 2-е", "11-28 00:00", "12-03 00:00"),
+        ("с 2-го по 2-е", "12-02 00:00", "12-03 00:00"),
+        ("с 1-го по 31-е", "10-01 00:00", "11-01 00:00"),
+        ("с 31-го по 2-е", "10-31 00:00", "11-03 00:00"),
         ("с 01.10 по 05.10", "10-01 00:00", "10-06 00:00"),
         ("вчера до 15.05", "12-02 00:00", "12-02 15:05"),
         ("вчера с 9.10 до 10.10", "12-02 09:10", "12-02 10:10"),
@@ -543,6 +577,28 @@ def test_open_windows_and_cross_year_ranges(phrase, start, end):
         ("29.03.2026", "2026-04-02 15:00", DST_TZ, "2026-03-29 00:00+01:00", "2026-03-30 00:00+02:00"),
         ("25.10.2026", "2026-11-02 15:00", DST_TZ, "2026-10-25 00:00+02:00", "2026-10-26 00:00+01:00"),
         (
+            "29.03.2026 с 00:00 до 24:00",
+            "2026-04-02 15:00",
+            DST_TZ,
+            "2026-03-29 00:00+01:00",
+            "2026-03-30 00:00+02:00",
+        ),
+        (
+            "25.10.2026 до полуночи",
+            "2026-11-02 15:00",
+            DST_TZ,
+            "2026-10-25 00:00+02:00",
+            "2026-10-26 00:00+01:00",
+        ),
+        # Bare day-of-month ranges across short months, leap/non-leap February, and year boundaries.
+        ("с 29-го по 30-е", "2026-03-03 17:00", TZ, "2026-01-29 00:00", "2026-01-31 00:00"),
+        ("с 30-го по 2-е", "2026-03-03 17:00", TZ, "2026-01-30 00:00", "2026-02-03 00:00"),
+        ("с 29-го по 2-е", "2026-03-03 17:00", TZ, "2026-01-29 00:00", "2026-02-03 00:00"),
+        ("с 1-го по 29-е", "2026-03-03 17:00", TZ, "2026-01-01 00:00", "2026-01-30 00:00"),
+        ("с 29-го по 2-е", "2024-03-03 17:00", TZ, "2024-02-29 00:00", "2024-03-03 00:00"),
+        ("с 1-го по 29-е", "2024-03-03 17:00", TZ, "2024-02-01 00:00", "2024-03-01 00:00"),
+        ("с 28-го по 2-е", "2026-01-03 17:00", TZ, "2025-12-28 00:00", "2026-01-03 00:00"),
+        (
             "за последние два часа",
             "2026-03-29 04:15",
             DST_TZ,
@@ -600,6 +656,10 @@ def test_evening_previous_night_clock_in_small_hours_succeeds(query, start, end)
         "собака в 07:00 вечера",
         "собака в 14 часов ночи",
         "собака в 9 часов дня",
+        "собака сегодня утром до полуночи",
+        "машина вчера вечером с 02 до 04",
+        "машина вчера вечером с 02 до 04, у дома",
+        "машина вчера вечером и сегодня утром с 18 до 20, у дома",
     ],
 )
 def test_conflicting_daypart_and_clock_raises_error(query):
@@ -608,13 +668,22 @@ def test_conflicting_daypart_and_clock_raises_error(query):
     assert select_language(query, "auto", "en", ()) is RUSSIAN
 
 
+def test_empty_midnight_clock_range_raises_error():
+    with pytest.raises(ValueError, match="non-empty time window"):
+        parse_time_window("машина вчера с 00:00 до 00:00", NOW, TZ.key, language=RUSSIAN)
+
+
 @pytest.mark.parametrize("language", ["ru", "auto"])
-async def test_conflicting_daypart_returns_protect_error(monkeypatch, language):
+@pytest.mark.parametrize(
+    "query",
+    ["собака сегодня утром в 20:00", "машина вчера вечером с 02 до 04, у дома"],
+)
+async def test_conflicting_daypart_returns_protect_error(monkeypatch, language, query):
     monkeypatch.setattr("keystone.search.time.time", lambda: NOW / 1000)
     config = Config()
     config.search.language = language
     svc, embed = service(config)
-    request_id, frame = make_request("NL_PARSE", {"querySentence": "собака сегодня утром в 20:00"})
+    request_id, frame = make_request("NL_PARSE", {"querySentence": query})
     response = decode_message(await svc.handle_frame(frame))
     assert response.header["id"] == request_id
     assert response.header["errorCode"] == 5
@@ -654,6 +723,11 @@ def test_non_temporal_and_invalid_dates_are_not_consumed(query, visual, has_time
         ("с 10 до 12, машина", "машина", "2026-12-03 10:00", "2026-12-03 12:00"),
         ("машина (с 10 до 12) у ворот", "машина у ворот", "2026-12-03 10:00", "2026-12-03 12:00"),
         ("3-го, машина у ворот", "машина у ворот", "2026-12-03 00:00", "2026-12-04 00:00"),
+        ("машина вчера вечером с 18 до 20, у дома", "машина у дома", "2026-12-02 18:00", "2026-12-02 20:00"),
+        ("машина вчера вечером с 7 до 9, у дома", "машина у дома", "2026-12-02 19:00", "2026-12-02 21:00"),
+        ("машина вчера с 02 до 04, у дома", "машина у дома", "2026-12-02 02:00", "2026-12-02 04:00"),
+        ("машина вчера вечером с 02 до 04 человек", "машина с 02 до 04 человек", "2026-12-02 18:00", "2026-12-03 00:00"),
+        ("машина с 1-го по 5-е, у дома", "машина у дома", "2026-11-01 00:00", "2026-11-06 00:00"),
     ],
 )
 def test_bare_ranges_and_ordinals_before_clause_punctuation(query, visual, start, end):
@@ -696,7 +770,9 @@ def test_command_stripping(query, expected_visual):
         ("человек в синей куртке сегодня утром", "en", RUSSIAN),
         ("кошка 03.12.2026", "en", RUSSIAN),
         ("снеговик 03.12.2026", "en", RUSSIAN),
+        ("снеговик 03-12-2026", "en", RUSSIAN),
         ("найди снеговика 03.12.2026", "en", RUSSIAN),
+        ("Почтальон Иван Петров", "en", RUSSIAN),
         ("red car вчера вечером", "en", RUSSIAN),
         ("dog в 15:30", "en", RUSSIAN),
         # Latin-only queries never select Russian.
@@ -711,9 +787,15 @@ def test_command_stripping(query, expected_visual):
         ("white van A123BC77", "en", None),
         # Protected Cyrillic inside an English query does not switch to Russian.
         ("white van А123ВС77", "en", None),
+        ("white van А123BC77", "en", None),
+        ("white van A123ВС77", "en", None),
+        ("white van А 123 BC 77", "en", None),
+        ("white van A 123 ВС 77", "en", None),
+        ("white van Ж123BC77", "en", RUSSIAN),
         ('white van "Красная Машина"', "en", None),
         ("white van «Красная Машина»", "en", None),
         ("white van near Иван Петров", "en", None),
+        ("Иван Сергеевич Петров", "en", None),
         # Default fallback language.
         ("car", "ru", RUSSIAN),
     ],
@@ -1025,6 +1107,18 @@ async def test_ollama_validates_russian_negation(monkeypatch, source, contradict
             "Красная Машина <keep0>",
             "red car <keep0>",
             "red car «Чёрная Кошка»",
+        ),
+        (
+            "Почтальон Иван Петров",
+            "Почтальон <keep0>",
+            "postman <keep0>",
+            "postman Иван Петров",
+        ),
+        (
+            "белый фургон А123BC77",
+            "белый фургон <keep0>",
+            "white van <keep0>",
+            "white van А123BC77",
         ),
     ],
 )

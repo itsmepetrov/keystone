@@ -3370,6 +3370,403 @@ async def test_analyzer_vaapi_processing_failure_falls_back(tmp_path, monkeypatc
     assert "rtsp://" not in caplog.text and "password" not in caplog.text
 
 
+def _vaapi_analyzer_camera(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.snapshot_max_width = 0
+    monkeypatch.setattr(aiport.sys, "platform", "linux")
+    monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda *_: True)
+    return svc, cam
+
+
+def _fake_ffmpeg_proc(
+    stdout_bytes: bytes = b"", stderr_bytes: bytes = b"", rc: int = 0
+) -> SimpleNamespace:
+    stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
+    if stdout_bytes:
+        stdout.feed_data(stdout_bytes)
+    stdout.feed_eof()
+    if stderr_bytes:
+        stderr.feed_data(stderr_bytes)
+    stderr.feed_eof()
+    return SimpleNamespace(
+        stdout=stdout, stderr=stderr, returncode=rc, wait=AsyncMock(return_value=rc)
+    )
+
+
+def test_vaapi_analyzer_filter_modes():
+    det_cpu = "scale=w='trunc(min(iw,1600)/2)*2':h=-2"
+    snap_cpu = "scale=w='trunc(min(iw,1920)/2)*2':h=-2"
+    det_vaapi = "scale_vaapi=w='trunc(min(iw,1600)/2)*2':h=-2:format=nv12,hwdownload,format=nv12"
+    snap_vaapi = "scale_vaapi=w='trunc(min(iw,1920)/2)*2':h=-2:format=nv12,hwdownload,format=nv12"
+
+    # Default VA-API path keeps frames on GPU surfaces through fps and scale_vaapi.
+    assert aiport.analyzer_video_filter(2.0, 1600, hwaccel="vaapi") == f"fps=2.0,{det_vaapi}"
+    assert aiport.analyzer_video_filter(2.0, 1600, hwaccel="vaapi", snapshot_max_width=1920) == (
+        f"[0:v:0]fps=2.0,split=2[d][s];[d]{det_vaapi}[det];[s]{snap_vaapi}[snap]"
+    )
+
+    # Reactive per-frame download scales/converts to nv12 on GPU and downloads before fps.
+    sync_single = aiport.analyzer_video_filter(
+        2.0, 1600, hwaccel="vaapi", vaapi_sync_every_surface=True
+    )
+    assert sync_single == f"{det_vaapi},fps=2.0"
+
+    sync_dual_wider_snap = aiport.analyzer_video_filter(
+        2.0, 1600, hwaccel="vaapi", snapshot_max_width=1920, vaapi_sync_every_surface=True
+    )
+    assert sync_dual_wider_snap == (
+        f"[0:v:0]{snap_vaapi},fps=2.0,split=2[d][s];[d]{det_cpu}[det];[s]{snap_cpu}[snap]"
+    )
+
+    sync_dual_narrower_snap = aiport.analyzer_video_filter(
+        2.0, 1600, hwaccel="vaapi", snapshot_max_width=960, vaapi_sync_every_surface=True
+    )
+    assert sync_dual_narrower_snap == (
+        f"[0:v:0]{det_vaapi},fps=2.0,split=2[d][s];"
+        f"[d]{det_cpu}[det];[s]scale=w='trunc(min(iw,960)/2)*2':h=-2[snap]"
+    )
+
+    assert (
+        aiport.analyzer_video_filter(
+            2.0, 1600, hwaccel="vaapi", relative_pts=True, vaapi_sync_every_surface=True
+        )
+        == f"{det_vaapi},setpts=PTS-STARTPTS,fps=2.0"
+    )
+    assert (
+        aiport.analyzer_video_filter(
+            2.0,
+            1600,
+            hwaccel="vaapi",
+            snapshot_max_width=1920,
+            relative_pts=True,
+            vaapi_sync_every_surface=True,
+        )
+        == f"[0:v:0]{snap_vaapi},setpts=PTS-STARTPTS,fps=2.0,split=2[d][s];"
+        f"[d]{det_cpu}[det];[s]{snap_cpu}[snap]"
+    )
+
+    # Non-VA-API backends ignore vaapi_sync_every_surface.
+    for backend in (None, "videotoolbox"):
+        for snap_w in (0, 1920):
+            assert aiport.analyzer_video_filter(
+                2.0, 1600, hwaccel=backend, snapshot_max_width=snap_w, vaapi_sync_every_surface=True
+            ) == aiport.analyzer_video_filter(
+                2.0, 1600, hwaccel=backend, snapshot_max_width=snap_w
+            )
+
+    default_args = aiport.build_analyzer_ffmpeg_args(
+        ffmpeg_path="ffmpeg",
+        stream_url="rtsp://192.0.2.10/s1",
+        detect_fps=2.0,
+        analyze_max_width=1600,
+        vaapi_device="/dev/dri/renderD128",
+        snapshot_max_width=1920,
+        snapshot_fd=7,
+    )
+    assert default_args[default_args.index("-filter_complex") + 1].startswith("[0:v:0]fps=2.0,split=2")
+
+    sync_args = aiport.build_analyzer_ffmpeg_args(
+        ffmpeg_path="ffmpeg",
+        stream_url="rtsp://192.0.2.10/s1",
+        detect_fps=2.0,
+        analyze_max_width=1600,
+        vaapi_device="/dev/dri/renderD128",
+        vaapi_sync_every_surface=True,
+        snapshot_max_width=1920,
+        snapshot_fd=7,
+    )
+    i_idx = sync_args.index("-i")
+    assert sync_args[i_idx - 6 : i_idx] == [
+        "-hwaccel",
+        "vaapi",
+        "-hwaccel_device",
+        "/dev/dri/renderD128",
+        "-hwaccel_output_format",
+        "vaapi",
+    ]
+    assert sync_args[sync_args.index("-filter_complex") + 1] == sync_dual_wider_snap
+
+
+async def test_analyzer_vaapi_sync_failure_switches_to_per_frame_download(
+    tmp_path, monkeypatch, caplog
+):
+    svc, cam = _vaapi_analyzer_camera(tmp_path, monkeypatch)
+    now = 100.0
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+
+    jpeg = _make_jpeg()
+    sync_err = (
+        b"[AVHWFramesContext @ 0x1] Failed to sync surface 0x4: 1 (operation failed).\n"
+        b"[Parsed_hwdownload_0 @ 0x2] Failed to download frame: -5.\n"
+        b"Error while filtering: Input/output error\n"
+    )
+    # Run 0: sync failure triggers immediate switch (no sleep, no retry slot).
+    # Run 1: clean restart proves per-frame mode persists.
+    # Runs 2-4: 3 subsequent mid-stream failures within 10 min trigger software fallback on run 5.
+    outcomes = [
+        (100.0, sync_err, 251),
+        (150.0, b"", 0),
+        (200.0, sync_err, 251),
+        (300.0, sync_err, 251),
+        (400.0, sync_err, 251),
+    ]
+    commands: list[tuple[str, ...]] = []
+    sleeps_before_run: list[int] = []
+    sleep = AsyncMock()
+
+    async def fake_exec(*args, **_kwargs):
+        nonlocal now
+        idx = len(commands)
+        commands.append(args)
+        sleeps_before_run.append(sleep.await_count)
+        if idx == len(outcomes):
+            raise asyncio.CancelledError
+        now, err, rc = outcomes[idx]
+        return _fake_ffmpeg_proc(jpeg, err, rc)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        with pytest.raises(asyncio.CancelledError):
+            await svc._analyze_camera_loop(cam)
+
+    assert len(commands) == 6
+    vfs = [cmd[cmd.index("-vf") + 1] for cmd in commands]
+    assert vfs[0].startswith("fps=") and "scale_vaapi=" in vfs[0]
+    for vf in vfs[1:5]:
+        assert vf.startswith("scale_vaapi=") and vf.index("hwdownload") < vf.index("fps=")
+    assert all("vaapi" in cmd for cmd in commands[:5])
+    assert "-hwaccel" not in commands[5]
+    assert sleeps_before_run == [0, 0, 1, 2, 3, 3]
+    assert cam.hwaccel_disabled
+    assert caplog.text.count("retrying with per-frame download before fps") == 1
+    assert "disabling VA-API" in caplog.text
+
+
+async def test_analyzer_vaapi_zero_frame_sync_failure_switches_once(
+    tmp_path, monkeypatch, caplog
+):
+    svc, cam = _vaapi_analyzer_camera(tmp_path, monkeypatch)
+    sync_err = (
+        b"[AVHWFramesContext @ 0x1] Failed to sync surface 0x4: 1 (operation failed).\n"
+        b"[Parsed_hwdownload_0 @ 0x2] Failed to download frame: -5.\n"
+    )
+    commands: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args, **_kwargs):
+        commands.append(args)
+        if len(commands) == 3:
+            raise asyncio.CancelledError
+        return _fake_ffmpeg_proc(b"", sync_err, 251)
+
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        with pytest.raises(asyncio.CancelledError):
+            await svc._analyze_camera_loop(cam)
+
+    assert len(commands) == 3
+    vf0 = commands[0][commands[0].index("-vf") + 1]
+    vf1 = commands[1][commands[1].index("-vf") + 1]
+    assert vf0.startswith("fps=") and "scale_vaapi=" in vf0
+    assert vf1.startswith("scale_vaapi=") and vf1.index("hwdownload") < vf1.index("fps=")
+    assert "-hwaccel" not in commands[2]
+    sleep.assert_not_awaited()
+    assert cam.hwaccel_disabled
+    assert caplog.text.count("retrying with per-frame download before fps") == 1
+    assert "disabling VA-API" in caplog.text
+    assert "FFmpeg exited before producing frames" not in caplog.text
+
+
+async def test_analyzer_vaapi_zero_frame_sync_switch_skips_zero_frame_counter(
+    tmp_path, monkeypatch, caplog
+):
+    svc, cam = _vaapi_analyzer_camera(tmp_path, monkeypatch)
+    sync_err = (
+        b"[AVHWFramesContext @ 0x1] Failed to sync surface 0x4: 1 (operation failed).\n"
+        b"[Parsed_hwdownload_0 @ 0x2] Failed to download frame: -5.\n"
+    )
+    # Two non-hardware 0-frame exits bring zero_frame_failures to 2; the third run's
+    # 0-frame sync failure must switch mode without incrementing the counter to 3.
+    outcomes = [
+        (b"Invalid decoder\n", 1),
+        (b"Invalid decoder\n", 1),
+        (sync_err, 251),
+    ]
+    commands: list[tuple[str, ...]] = []
+    sleeps_before_run: list[int] = []
+    sleep = AsyncMock()
+
+    async def fake_exec(*args, **_kwargs):
+        idx = len(commands)
+        commands.append(args)
+        sleeps_before_run.append(sleep.await_count)
+        if idx == len(outcomes):
+            raise asyncio.CancelledError
+        err, rc = outcomes[idx]
+        return _fake_ffmpeg_proc(b"", err, rc)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        with pytest.raises(asyncio.CancelledError):
+            await svc._analyze_camera_loop(cam)
+
+    assert len(commands) == 4
+    vfs = [cmd[cmd.index("-vf") + 1] for cmd in commands]
+    for vf in vfs[:3]:
+        assert vf.startswith("fps=") and "scale_vaapi=" in vf
+    assert vfs[3].startswith("scale_vaapi=") and vfs[3].index("hwdownload") < vfs[3].index("fps=")
+    assert all("vaapi" in cmd for cmd in commands)
+    assert sleeps_before_run == [0, 1, 2, 2]
+    assert not cam.hwaccel_disabled
+    assert caplog.text.count("retrying with per-frame download before fps") == 1
+    assert "disabling VA-API" not in caplog.text
+
+
+async def test_analyzer_vaapi_direct_rtsp_sync_failure_without_hwdownload_switches(
+    tmp_path, monkeypatch, caplog
+):
+    svc, cam = _vaapi_analyzer_camera(tmp_path, monkeypatch)
+    jpeg = _make_jpeg()
+    sync_err = (
+        b"[AVHWFramesContext @ 0x1] Failed to sync surface 0x4: 1 (operation failed).\n"
+        b"Error while filtering: Input/output error\n"
+    )
+    commands: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args, **_kwargs):
+        commands.append(args)
+        if len(commands) == 2:
+            raise asyncio.CancelledError
+        return _fake_ffmpeg_proc(jpeg, sync_err, 251)
+
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        with pytest.raises(asyncio.CancelledError):
+            await svc._analyze_camera_loop(cam)
+
+    assert len(commands) == 2
+    assert cam.stream_url in commands[0]
+    vf0 = commands[0][commands[0].index("-vf") + 1]
+    vf1 = commands[1][commands[1].index("-vf") + 1]
+    assert vf0.startswith("fps=") and "scale_vaapi=" in vf0
+    assert vf1.startswith("scale_vaapi=") and vf1.index("hwdownload") < vf1.index("fps=")
+    assert not cam.hwaccel_disabled
+    sleep.assert_not_awaited()
+    assert "retrying with per-frame download before fps" in caplog.text
+    assert "disabling VA-API" not in caplog.text
+
+
+async def test_analyzer_vaapi_midstream_failure_retries_same_backend(
+    tmp_path, monkeypatch, caplog
+):
+    svc, cam = _vaapi_analyzer_camera(tmp_path, monkeypatch)
+    jpeg = _make_jpeg()
+    hw_err = (
+        b"[Parsed_hwdownload_0 @ 0x2] Failed to download frame: -5.\n"
+        b"Error while filtering: Input/output error\n"
+    )
+    commands: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args, **_kwargs):
+        commands.append(args)
+        if len(commands) == 3:
+            raise asyncio.CancelledError
+        if len(commands) == 1:
+            return _fake_ffmpeg_proc(jpeg, hw_err, 251)
+        return _fake_ffmpeg_proc(jpeg, b"", 0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        with pytest.raises(asyncio.CancelledError):
+            await svc._analyze_camera_loop(cam)
+
+    assert len(commands) == 3
+    for cmd in commands:
+        assert "vaapi" in cmd
+        assert cmd[cmd.index("-vf") + 1].startswith("fps=")
+    assert not cam.hwaccel_disabled
+    assert "retrying VA-API" in caplog.text
+    assert "per-frame download" not in caplog.text
+    assert "disabling VA-API" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("timestamps", "falls_back"),
+    [
+        ([100.0, 200.0, 300.0], True),
+        ([100.0, 200.0, 100.0 + aiport.ANALYZER_HW_FAILURE_WINDOW_S], False),
+    ],
+)
+async def test_analyzer_vaapi_repeated_midstream_failures_fall_back(
+    tmp_path, monkeypatch, caplog, timestamps, falls_back
+):
+    svc, cam = _vaapi_analyzer_camera(tmp_path, monkeypatch)
+    now = timestamps[0]
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+
+    jpeg = _make_jpeg()
+    hw_err = b"[Parsed_hwdownload_0 @ 0x2] Failed to download frame: -5.\n"
+    backends: list[str | None] = []
+
+    async def fake_exec(*args, **_kwargs):
+        nonlocal now
+        backends.append(args[args.index("-hwaccel") + 1] if "-hwaccel" in args else None)
+        idx = len(backends) - 1
+        if idx == len(timestamps):
+            raise asyncio.CancelledError
+        now = timestamps[idx]
+        return _fake_ffmpeg_proc(jpeg, hw_err, 251)
+
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        with pytest.raises(asyncio.CancelledError):
+            await svc._analyze_camera_loop(cam)
+
+    assert backends == ["vaapi"] * 3 + [None if falls_back else "vaapi"]
+    assert cam.hwaccel_disabled is falls_back
+    assert ("disabling VA-API" in caplog.text) is falls_back
+    assert sleep.await_count == (2 if falls_back else 3)
+
+
+async def test_analyzer_videotoolbox_midstream_failure_disables_immediately(
+    tmp_path, monkeypatch, caplog
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.acceleration.ffmpeg_hwaccel = "videotoolbox"
+    monkeypatch.setattr(aiport.sys, "platform", "darwin")
+    monkeypatch.setattr(hw_probe, "probe_videotoolbox", lambda *_: True)
+
+    proc = _fake_ffmpeg_proc(
+        _make_jpeg(), b"VideoToolbox hardware accelerator failed to decode picture\n", 1
+    )
+    launch = AsyncMock(side_effect=[proc, asyncio.CancelledError])
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        with pytest.raises(asyncio.CancelledError):
+            await svc._analyze_camera_loop(cam)
+
+    assert launch.await_count == 2
+    assert "videotoolbox" in launch.await_args_list[0].args
+    assert "-hwaccel" not in launch.await_args_list[1].args
+    assert cam.hwaccel_disabled
+    assert cam.frames_analyzed == 1
+    sleep.assert_not_awaited()
+    assert "disabling VideoToolbox" in caplog.text
+    assert "retrying" not in caplog.text
+
+
 async def test_analyzer_zero_frame_ffmpeg_exit_warning_is_rate_limited(tmp_path, monkeypatch, caplog):
     svc, cam = _analyzer_camera(tmp_path)
     cam.stream_url = "rtsp://user:secret password@192.0.2.10/path-key?token=example-token"

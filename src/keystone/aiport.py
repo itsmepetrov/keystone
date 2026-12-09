@@ -394,6 +394,9 @@ ANALYZER_STALL_SECONDS = 180
 ANALYZER_LAG_WINDOW_S = 300.0
 ANALYZER_OVERFLOW_WARN_INTERVAL_S = 600.0
 ANALYZER_EXIT_WARN_INTERVAL_S = 300.0
+# Repeated mid-stream VA-API hardware failures within this window fall back to software decode.
+ANALYZER_HW_FAILURE_LIMIT = 3
+ANALYZER_HW_FAILURE_WINDOW_S = 600.0
 DIRECT_RTSP_MAX_LAG_MS = 10_000
 SOURCE_SNAPSHOT_TIMEOUT_S = 8.0
 # The session has no read timeout and heartbeats start only after the upgrade, so bound the handshake.
@@ -460,8 +463,8 @@ _NETWORK_FAILURE = re.compile(
     re.IGNORECASE,
 )
 _HARDWARE_FAILURE = re.compile(
-    r"va-?api|hwaccel|hwdownload|hwframe download|renderd|\bihd|libva|device creation failed|"
-    r"vaprofile|processing pipeline config|"
+    r"va-?api|hwaccel|hwdownload|hwframe download|failed to sync surface|renderd|\bihd|libva|"
+    r"device creation failed|vaprofile|processing pipeline config|"
     r"videotoolbox|vtdecoder|cvpixelbuffer|scale_vt|hardware accelerator failed|"
     r"no such filter|impossible to convert between the formats",
     re.IGNORECASE,
@@ -485,6 +488,7 @@ def analyzer_video_filter(
     *,
     vaapi: bool = False,
     hwaccel: str | None = None,
+    vaapi_sync_every_surface: bool = False,
     videotoolbox_format: str = "nv12",
     snapshot_max_width: int = 0,
     relative_pts: bool = False,
@@ -497,10 +501,17 @@ def analyzer_video_filter(
     there is no separate snapshot output).
 
     When ``vaapi=True`` (or ``hwaccel="vaapi"``), frames stay on GPU surfaces through ``fps`` and
-    ``scale_vaapi`` so only the downscaled ``detect_fps`` frames are copied to system RAM. When
-    ``hwaccel="videotoolbox"``, frames stay on VideoToolbox surfaces through ``fps`` before
-    ``hwdownload`` and scaling; forcing ``videotoolbox_vld`` output also makes FFmpeg
-    fail instead of silently falling back to software decode while Keystone reports VideoToolbox.
+    ``scale_vaapi`` by default so only the downscaled ``detect_fps`` frames are copied to system
+    RAM. Passing ``vaapi_sync_every_surface=True`` moves ``scale_vaapi`` (capped at
+    ``max(max_width, snapshot_max_width)`` with ``format=nv12``) and ``hwdownload,format=nv12``
+    before ``fps`` (and ``setpts``) so every decoded surface is synchronized before ``fps`` drops
+    frames, working around ``Failed to sync surface`` in Intel's iHD driver
+    (intel/media-driver#2033) while keeping 10-bit HEVC (``p010le``) conversion and 4K+ downscaling
+    on the GPU. Keeping ``-hwaccel_output_format vaapi`` with an explicit VA-API filter also makes
+    FFmpeg fail on software frames instead of silently falling back to software decode while
+    Keystone reports VA-API. When ``hwaccel="videotoolbox"``, frames stay on VideoToolbox surfaces
+    through ``fps`` before ``hwdownload`` and scaling; forcing ``videotoolbox_vld`` output provides
+    the same fail-fast behavior for VideoToolbox.
 
     With ``snapshot_max_width``, this is instead a -filter_complex graph that splits every sampled
     frame into ``[det]`` (``max_width``) and ``[snap]`` (``snapshot_max_width``) outputs, so the
@@ -510,12 +521,18 @@ def analyzer_video_filter(
     sample = f"fps={detect_fps}"
     if relative_pts:
         sample = "setpts=PTS-STARTPTS," + sample
-    if hwaccel == "videotoolbox":
+    scale_on_vaapi = vaapi
+    if vaapi and vaapi_sync_every_surface:
+        sample = f"{_analyzer_scale(max(max_width, snapshot_max_width), vaapi=True)},{sample}"
+        if not snapshot_max_width:
+            return sample
+        scale_on_vaapi = False
+    elif hwaccel == "videotoolbox":
         sample += f",hwdownload,format={videotoolbox_format}"
-    detect = _analyzer_scale(max_width, vaapi=vaapi)
+    detect = _analyzer_scale(max_width, vaapi=scale_on_vaapi)
     if not snapshot_max_width:
         return f"{sample},{detect}"
-    snapshot = _analyzer_scale(snapshot_max_width, vaapi=vaapi)
+    snapshot = _analyzer_scale(snapshot_max_width, vaapi=scale_on_vaapi)
     return f"[0:v:0]{sample},split=2[d][s];[d]{detect}[det];[s]{snapshot}[snap]"
 
 
@@ -527,6 +544,7 @@ def build_analyzer_ffmpeg_args(
     analyze_max_width: int,
     vaapi_device: str | None = None,
     hwaccel_backend: str | None = None,
+    vaapi_sync_every_surface: bool = False,
     videotoolbox_format: str = "nv12",
     snapshot_max_width: int = 0,
     snapshot_fd: int | None = None,
@@ -592,6 +610,7 @@ def build_analyzer_ffmpeg_args(
         detect_fps,
         analyze_max_width,
         hwaccel=filter_hwaccel,
+        vaapi_sync_every_surface=vaapi_sync_every_surface,
         videotoolbox_format=videotoolbox_format,
         snapshot_max_width=snapshot_max_width if snapshot_fd is not None else 0,
         relative_pts=replay,
@@ -4122,11 +4141,13 @@ class AiPortService:
         backoff = 1.0
         motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
         zero_frame_failures = 0
+        midstream_hw_failures: deque[float] = deque()
         next_exit_warning_at = float("-inf")
         baseline_seeded = False
         # A late verification must only update the cache of the stream that submitted it.
         animal_decisions: list[AnimalDecision] = []
         schedule = MotionDecoderSchedule(time.monotonic())
+        vaapi_sync_every_surface = False
         videotoolbox_format = "nv12"
         retrying_videotoolbox_format = False
         assert cam.tracker is not None
@@ -4247,6 +4268,7 @@ class AiPortService:
                     analyze_max_width=analyze_width,
                     vaapi_device=vaapi_device,
                     hwaccel_backend=hwaccel,
+                    vaapi_sync_every_surface=vaapi_sync_every_surface,
                     videotoolbox_format=videotoolbox_format,
                     snapshot_max_width=snapshot_width,
                     snapshot_fd=snapshot_frames.write_fd if snapshot_frames else None,
@@ -4812,21 +4834,72 @@ class AiPortService:
                 retrying_videotoolbox_format = True
                 continue
             excerpt = " ".join(diagnostic.split())[:240]
+            if (
+                hardware_error
+                and hwaccel == "vaapi"
+                and not vaapi_sync_every_surface
+                and "failed to sync surface" in diagnostic.lower()
+            ):
+                vaapi_sync_every_surface = True
+                LOG.warning(
+                    "AI Port analyzer VA-API hit surface sync failure for %s (rc=%s); "
+                    "retrying with per-frame download before fps%s",
+                    cam.device_id,
+                    rc,
+                    f" ({excerpt})" if excerpt else "",
+                )
+                continue
             if not hardware_error:
                 zero_frame_failures = 0
             else:
+                backend_label = "VA-API" if hwaccel == "vaapi" else "VideoToolbox"
+                disable_hwaccel = False
                 if frames_this_run == 0:
                     zero_frame_failures += 1
-                if hardware_failure or zero_frame_failures >= 3:
+                    disable_hwaccel = bool(hardware_failure or zero_frame_failures >= 3)
+                elif hardware_failure and hwaccel == "vaapi":
+                    now = time.monotonic()
+                    cutoff = now - ANALYZER_HW_FAILURE_WINDOW_S
+                    while midstream_hw_failures and midstream_hw_failures[0] <= cutoff:
+                        midstream_hw_failures.popleft()
+                    midstream_hw_failures.append(now)
+                    if len(midstream_hw_failures) >= ANALYZER_HW_FAILURE_LIMIT:
+                        disable_hwaccel = True
+                    else:
+                        LOG.warning(
+                            "AI Port analyzer %s failed mid-stream for %s after %d %s (rc=%s; %d/%d in %.0fs); retrying %s%s",
+                            backend_label,
+                            cam.device_id,
+                            frames_this_run,
+                            "frame" if frames_this_run == 1 else "frames",
+                            rc,
+                            len(midstream_hw_failures),
+                            ANALYZER_HW_FAILURE_LIMIT,
+                            ANALYZER_HW_FAILURE_WINDOW_S,
+                            backend_label,
+                            f" ({excerpt})" if excerpt else "",
+                        )
+                elif hardware_failure:
+                    disable_hwaccel = True
+                if disable_hwaccel:
+                    if decoder_stalled:
+                        reason = "it produced no frames from the camera stream"
+                    elif frames_this_run > 0 and hwaccel == "vaapi":
+                        reason = (
+                            f"{len(midstream_hw_failures)} mid-stream ffmpeg failures in "
+                            f"{ANALYZER_HW_FAILURE_WINDOW_S:.0f}s (rc={rc})"
+                        )
+                    else:
+                        reason = f"ffmpeg failure (rc={rc})"
                     cam.hwaccel_disabled = True
+                    midstream_hw_failures.clear()
                     camera_clock_retry_at = 0.0
                     camera_clock_backoff = 1.0
                     LOG.warning(
                         "AI Port analyzer disabling %s for %s after %s; using software decode%s",
-                        "VA-API" if hwaccel == "vaapi" else "VideoToolbox",
+                        backend_label,
                         cam.device_id,
-                        "it produced no frames from the camera stream" if decoder_stalled
-                        else f"ffmpeg failure (rc={rc})",
+                        reason,
                         f" ({excerpt})" if excerpt else "",
                     )
                     continue

@@ -3410,6 +3410,10 @@ def test_vaapi_analyzer_filter_modes():
         2.0, 1600, hwaccel="vaapi", vaapi_sync_every_surface=True
     )
     assert sync_single == f"{det_vaapi},fps=2.0"
+    assert (
+        aiport.analyzer_video_filter(2.0, 1601, hwaccel="vaapi", vaapi_sync_every_surface=True)
+        == f"{det_vaapi},fps=2.0"
+    )
 
     sync_dual_wider_snap = aiport.analyzer_video_filter(
         2.0, 1600, hwaccel="vaapi", snapshot_max_width=1920, vaapi_sync_every_surface=True
@@ -3587,12 +3591,14 @@ async def test_analyzer_vaapi_zero_frame_sync_switch_skips_zero_frame_counter(
         b"[AVHWFramesContext @ 0x1] Failed to sync surface 0x4: 1 (operation failed).\n"
         b"[Parsed_hwdownload_0 @ 0x2] Failed to download frame: -5.\n"
     )
-    # Two non-hardware 0-frame exits bring zero_frame_failures to 2; the third run's
-    # 0-frame sync failure must switch mode without incrementing the counter to 3.
+    # One generic 0-frame exit brings zero_frame_failures to 1; the sync failure switches
+    # mode without incrementing the counter, so a second generic exit stays on VA-API and
+    # only the third generic exit (fourth run) disables VA-API.
     outcomes = [
         (b"Invalid decoder\n", 1),
-        (b"Invalid decoder\n", 1),
         (sync_err, 251),
+        (b"Invalid decoder\n", 1),
+        (b"Invalid decoder\n", 1),
     ]
     commands: list[tuple[str, ...]] = []
     sleeps_before_run: list[int] = []
@@ -3613,15 +3619,57 @@ async def test_analyzer_vaapi_zero_frame_sync_switch_skips_zero_frame_counter(
         with pytest.raises(asyncio.CancelledError):
             await svc._analyze_camera_loop(cam)
 
-    assert len(commands) == 4
+    assert len(commands) == 5
     vfs = [cmd[cmd.index("-vf") + 1] for cmd in commands]
-    for vf in vfs[:3]:
+    for vf in vfs[:2]:
         assert vf.startswith("fps=") and "scale_vaapi=" in vf
-    assert vfs[3].startswith("scale_vaapi=") and vfs[3].index("hwdownload") < vfs[3].index("fps=")
-    assert all("vaapi" in cmd for cmd in commands)
-    assert sleeps_before_run == [0, 1, 2, 2]
-    assert not cam.hwaccel_disabled
+    for vf in vfs[2:4]:
+        assert vf.startswith("scale_vaapi=") and vf.index("hwdownload") < vf.index("fps=")
+    assert all("vaapi" in cmd for cmd in commands[:4])
+    assert "-hwaccel" not in commands[4]
+    assert sleeps_before_run == [0, 1, 1, 2, 2]
+    assert cam.hwaccel_disabled
     assert caplog.text.count("retrying with per-frame download before fps") == 1
+    assert "disabling VA-API" in caplog.text
+
+
+async def test_analyzer_vaapi_sync_failure_timeout_switches_to_per_frame_download(
+    tmp_path, monkeypatch, caplog
+):
+    svc, cam = _vaapi_analyzer_camera(tmp_path, monkeypatch)
+    jpeg = _make_jpeg()
+    sync_err = (
+        b"[AVHWFramesContext @ 0x1] Failed to sync surface 0x4: 1 (operation failed).\n"
+        b"[Parsed_hwdownload_0 @ 0x2] Failed to download frame: -5.\n"
+    )
+    commands: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args, **_kwargs):
+        commands.append(args)
+        if len(commands) == 2:
+            raise asyncio.CancelledError
+        proc = _fake_ffmpeg_proc(jpeg, sync_err, rc=0)
+        proc.returncode = None
+        proc.terminate = Mock(side_effect=lambda: setattr(proc, "returncode", -15))
+        proc.wait = AsyncMock(side_effect=[TimeoutError, -15])
+        return proc
+
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        with pytest.raises(asyncio.CancelledError):
+            await svc._analyze_camera_loop(cam)
+
+    assert len(commands) == 2
+    vf0 = commands[0][commands[0].index("-vf") + 1]
+    vf1 = commands[1][commands[1].index("-vf") + 1]
+    assert vf0.startswith("fps=") and "scale_vaapi=" in vf0
+    assert vf1.startswith("scale_vaapi=") and vf1.index("hwdownload") < vf1.index("fps=")
+    assert "vaapi" in commands[1]
+    assert not cam.hwaccel_disabled
+    sleep.assert_not_awaited()
+    assert "retrying with per-frame download before fps" in caplog.text
     assert "disabling VA-API" not in caplog.text
 
 

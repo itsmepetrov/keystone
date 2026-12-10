@@ -504,10 +504,11 @@ def analyzer_video_filter(
     ``scale_vaapi`` by default so only the downscaled ``detect_fps`` frames are copied to system
     RAM. Passing ``vaapi_sync_every_surface=True`` moves ``scale_vaapi`` (capped at
     ``max(max_width, snapshot_max_width)`` with ``format=nv12``) and ``hwdownload,format=nv12``
-    before ``fps`` (and ``setpts``) so every decoded surface is synchronized before ``fps`` drops
-    frames, working around ``Failed to sync surface`` in Intel's iHD driver
-    (intel/media-driver#2033) while keeping 10-bit HEVC (``p010le``) conversion and 4K+ downscaling
-    on the GPU. Keeping ``-hwaccel_output_format vaapi`` with an explicit VA-API filter also makes
+    before ``fps`` (and ``setpts``) so every decoded frame passes through ``scale_vaapi`` and
+    ``hwdownload`` before ``fps`` drops frames (synchronizing each decoded surface in passthrough
+    or its VPP output when scaling/converting), working around ``Failed to sync surface`` in
+    Intel's iHD driver (intel/media-driver#2033) while keeping 10-bit HEVC (``p010le``) conversion
+    and 4K+ downscaling on the GPU. Keeping ``-hwaccel_output_format vaapi`` with an explicit VA-API filter also makes
     FFmpeg fail on software frames instead of silently falling back to software decode while
     Keystone reports VA-API. When ``hwaccel="videotoolbox"``, frames stay on VideoToolbox surfaces
     through ``fps`` before ``hwdownload`` and scaling; forcing ``videotoolbox_vld`` output provides
@@ -4835,7 +4836,7 @@ class AiPortService:
                 continue
             excerpt = " ".join(diagnostic.split())[:240]
             if (
-                hardware_error
+                (hardware_error or network_timeout)
                 and hwaccel == "vaapi"
                 and not vaapi_sync_every_surface
                 and "failed to sync surface" in diagnostic.lower()

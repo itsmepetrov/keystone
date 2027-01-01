@@ -126,6 +126,13 @@ def _cos(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / max(1e-12, float(np.linalg.norm(a) * np.linalg.norm(b))))
 
 
+def is_new_face(face: DetectedFace, seen: Sequence[np.ndarray]) -> bool:
+    """Whether the face matches none of the ``seen`` embeddings by the event dedup threshold."""
+    return face.embedding is not None and all(
+        _cos(face.embedding, embedding) < FACE_DEDUP_SIMILARITY for embedding in seen
+    )
+
+
 def deduplicate_event_faces(
     faces: Sequence[DetectedFace],
     *,

@@ -1082,24 +1082,47 @@ def _meta_observations(body: dict[str, Any]) -> list[TrackObservation]:
     ]
 
 
-def caption_detections(body: dict[str, Any]) -> list[tuple[int, str | None, float]]:
+def caption_detections(body: dict[str, Any]) -> list[tuple[int, str, float]]:
     """(ts, kind, confidence) of Protect's detections, for choosing caption frames.
 
     For AI Port events Protect repeats the thumbnail detections in roiMeta, stamped with the key moment
-    near the end of the event. The subject may have left by then, so skip roiMeta entries from that time.
+    near the end of the event. The subject may have left by then, so at a key moment where Protect
+    repeated a thumbnail detection, skip repeated copies and tracks without a thumbnail while keeping
+    known tracks whose box or confidence changed.
     """
     thumbnails = extract_meta_regions(body.get("thumbnailMeta"))
     rois = extract_meta_regions(body.get("roiMeta"))
-    seen_at = {(tracker, tuple(coord), conf): ts for tracker, ts, coord, _kind, conf in thumbnails}
+    raw_moments = body.get("keyMoments")
+    if not isinstance(raw_moments, (list, tuple)):
+        raw_moments = [body["keyMoment"]] if "keyMoment" in body else []
+    key_moments = {ts for m in raw_moments if (ts := _meta_integer(m)) is not None}
+
+    thumb_trackers: set[int] = set()
+    thumb_times: dict[tuple[int, tuple[float, ...], float], set[int]] = {}
+    for tracker, ts, coord, _kind, conf in thumbnails:
+        thumb_trackers.add(tracker)
+        thumb_times.setdefault((tracker, tuple(coord), conf), set()).add(ts)
+
+    def _is_repeated(tracker: int, ts: int, coord: list[float], conf: float) -> bool:
+        seen = thumb_times.get((tracker, tuple(coord), conf))
+        return seen is not None and ts not in seen
+
     restamped = {
-        ts for tracker, ts, coord, _kind, conf in rois if seen_at.get((tracker, tuple(coord), conf), ts) != ts
+        ts
+        for tracker, ts, coord, _kind, conf in rois
+        if ts in key_moments and _is_repeated(tracker, ts, coord, conf)
     }
-    return [
-        (ts, _meta_object_kind(source, kind), conf)
-        for source, regions in (("thumbnailMeta", thumbnails), ("roiMeta", rois))
-        for _tracker, ts, _coord, kind, conf in regions
-        if source == "thumbnailMeta" or ts not in restamped
+    detections = [
+        (ts, _meta_object_kind("thumbnailMeta", kind), conf)
+        for _tracker, ts, _coord, kind, conf in thumbnails
     ]
+    detections.extend(
+        (ts, _meta_object_kind("roiMeta", kind), conf)
+        for tracker, ts, coord, kind, conf in rois
+        if ts not in restamped
+        or (tracker in thumb_trackers and not _is_repeated(tracker, ts, coord, conf))
+    )
+    return detections
 
 
 def caption_evidence(body: dict[str, Any], timestamps: Sequence[int], max_side: int) -> CaptionEvidence:

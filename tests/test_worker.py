@@ -614,32 +614,43 @@ async def test_describe_image_splits_protect_identity_labels(worker, with_person
 
 
 @pytest.mark.parametrize(
-    ("thumbnails", "rois", "max_frames", "offsets"),
+    ("key_moment", "thumbnails", "rois", "max_frames", "offsets"),
     [
         # AI Port: roiMeta repeats the thumbnail boxes at the key moment, after the people have left.
-        ([(1, 4000, 200), (2, 9000, 300)], [(1, 28_000, 200), (2, 28_000, 300)], 1, [9.0]),
-        ([(1, 4000, 200), (2, 9000, 300)], [(1, 28_000, 200), (2, 28_000, 300)], 3, [4.0, 9.0]),
-        # A track without a thumbnail has the same wrong time.
-        ([(1, 9000, 200)], [(1, 28_000, 200), (3, 28_000, 400)], 1, [9.0]),
+        (28_000, [(1, 4000, 200), (2, 9000, 300)], [(1, 28_000, 200), (2, 28_000, 300)], 1, [9.0]),
+        (28_000, [(1, 4000, 200), (2, 9000, 300)], [(1, 28_000, 200), (2, 28_000, 300)], 3, [4.0, 9.0]),
+        # A track without a thumbnail has the same wrong time at that key moment.
+        (28_000, [(1, 9000, 200)], [(1, 28_000, 200), (3, 28_000, 400)], 1, [9.0]),
+        # Away from a key moment, a repeated box does not drop other detections at that time.
+        (
+            4000,
+            [(1, 4000, 200, 0.8, "vehicle")],
+            [(1, 18_000, 200, 0.8, "vehicle"), (2, 18_000, 400, 0.7, "person")],
+            3,
+            [4.0, 18.0],
+        ),
+        # At a key moment, a repeated box does not mask another known track whose box or confidence changed.
+        (28_000, [(1, 4000, 200), (2, 9000, 300)], [(1, 28_000, 200), (2, 28_000, 500)], 1, [28.0]),
+        (28_000, [(1, 4000, 200), (2, 9000, 300)], [(1, 28_000, 200), (2, 28_000, 300, 0.9)], 1, [28.0]),
         # A box or confidence of its own, or the thumbnail's own time, means a real detection.
-        ([(1, 9000, 200)], [(1, 28_000, 500)], 1, [28.0]),
-        ([(1, 9000, 200)], [(1, 28_000, 200, 0.9)], 1, [28.0]),
-        ([(1, 28_000, 200)], [(1, 28_000, 200)], 1, [28.0]),
-        ([], [(1, 28_000, 200)], 1, [28.0]),
+        (28_000, [(1, 9000, 200)], [(1, 28_000, 500)], 1, [28.0]),
+        (28_000, [(1, 9000, 200)], [(1, 28_000, 200, 0.9)], 1, [28.0]),
+        (28_000, [(1, 28_000, 200)], [(1, 28_000, 200)], 1, [28.0]),
+        (28_000, [], [(1, 28_000, 200)], 1, [28.0]),
     ],
 )
 async def test_caption_ignores_thumbnail_boxes_repeated_at_the_key_moment(
-    worker, long_recognize_event, thumbnails, rois, max_frames, offsets,
+    worker, long_recognize_event, key_moment, thumbnails, rois, max_frames, offsets,
 ):
-    def meta(tracker, ms, x, confidence=None):
-        item = object_meta(tracker, EXPORT_START + ms, "person", confidence or 0.5 + tracker / 10)
+    def meta(tracker, ms, x, confidence=None, kind="person"):
+        item = object_meta(tracker, EXPORT_START + ms, kind, confidence or 0.5 + tracker / 10)
         item["roi"]["coord"] = [x, 100, 300, 400]
         return item
 
     worker.config.vision.max_frames = max_frames
     worker.config.caption_window_ms = 30_000
     body = long_recognize_event
-    body["keyMoments"] = [EXPORT_START + 28_000]
+    body["keyMoments"] = [EXPORT_START + key_moment]
     body["thumbnailMeta"] = [meta(*item) for item in thumbnails]
     body["roiMeta"] = [meta(*item) for item in rois]
     frame = BytesIO()

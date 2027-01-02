@@ -110,7 +110,7 @@ from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_video_decode
 from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
-from .native_face import PERSON_LINK_MIN_CONTAINMENT, face_containment, is_new_face
+from .native_face import PERSON_LINK_MIN_CONTAINMENT, ReportedFace, face_containment, is_new_face
 from .onvif_discovery import discover_events
 from .onvif_events import MAX_NOTIFICATION_AGE_MS, listen_motion
 from .onvif_substream import discover_onvif_substream
@@ -322,9 +322,9 @@ class PairedCameraState:
     audio_events_by_type: dict[str, int] = field(default_factory=dict)
     last_face_scan: float = 0.0  # monotonic seconds of the last native face scan
     last_face_scan_frame: int | None = None  # frames_analyzed at the last native face scan
-    # The same two clocks for the last scan that reported every face, and embeddings reported since
+    # The same two clocks for the last scan that reported every face, and faces reported since
     last_face_report: tuple[float, int | None] = (0.0, None)
-    reported_faces: list[Any] = field(default_factory=list)
+    reported_faces: list[ReportedFace] = field(default_factory=list)
     faces_detected: int = 0
     lpr_last_mono: float = 0.0
     plates_recognized: int = 0
@@ -4231,7 +4231,10 @@ class AiPortService:
                     cam.reported_faces.clear()
             else:
                 faces = [face for face in faces if is_new_face(face, cam.reported_faces)]
-            cam.reported_faces += [face.embedding for face in faces if face.embedding is not None]
+            for face in faces:
+                if face.embedding is not None:
+                    name = face.match.name if face.match is not None else None
+                    cam.reported_faces.append((name, face.embedding))
         if faces:
             cam.faces_detected += len(faces)
             self.total_faces += len(faces)

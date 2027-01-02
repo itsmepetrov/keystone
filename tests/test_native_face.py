@@ -34,6 +34,7 @@ from keystone.face import (
     DetectedFace,
     FaceDetection,
     FaceEventResult,
+    FaceMatch,
     FaceRecognizer,
     crop_square_face_jpeg,
     estimate_face_pose,
@@ -1634,6 +1635,56 @@ async def test_aiport_fast_face_scan_reports_each_face_once_between_normal_inter
     assert (len(rec.calls), record.await_count) == (6, 3)
 
 
+def _activity_faces(frame, similarity, first_name, second_name, *, same_position=False):
+    left = (80, 100, 140, 160)
+    right = (460, 100, 520, 160)
+    a, b = np.eye(2, 512, dtype=np.float32)
+    first = _face(left, a, image=frame, sharpness=250.0)
+    embedding = similarity * a + float(np.sqrt(1 - similarity**2)) * b
+    second = _face(left if same_position else right, embedding, image=frame, sharpness=250.0)
+    for face, name in ((first, first_name), (second, second_name)):
+        if name is not None:
+            face.match = FaceMatch(name, 0.9, 0.2, face.detection)
+    return first, second
+
+
+@pytest.mark.parametrize("joining", [True, False])
+async def test_aiport_fast_face_scan_reports_distinct_gallery_matches(tmp_path, monkeypatch, joining):
+    frame = _jpeg()
+    first, second = _activity_faces(frame, 0.60, "A", "B")
+    svc, cam, rec = _brief_camera(tmp_path, face_scan_interval_until_face=0.0)
+    record = AsyncMock()
+    monkeypatch.setattr(svc, "_record_activity", record)
+    rec.faces = [first]
+    await _scan_and_track(svc, cam, [LEFT_PERSON], frame, 0)
+    rec.faces = [first, second] if joining else [second]
+    people = [LEFT_PERSON, RIGHT_PERSON] if joining else [RIGHT_PERSON]
+    events = await _scan_and_track(svc, cam, people, frame, 1)
+    assert list(second.box_1000()) in _face_coords(events)
+    reports = [call.args[0]["identities"] for call in record.await_args_list]
+    assert [[m["name"] for m in matches] for matches in reports] == [["A"], ["B"]]
+
+
+@pytest.mark.parametrize(
+    ("first_name", "second_name", "similarity", "reports"),
+    [("A", "A", 0.54, 2), ("A", None, 0.60, 2), (None, "A", 0.54, 4), (None, None, 0.60, 2)],
+)
+async def test_aiport_fast_face_scan_activity_fallback(
+    tmp_path, monkeypatch, first_name, second_name, similarity, reports
+):
+    frame = _jpeg()
+    faces = _activity_faces(frame, similarity, first_name, second_name, same_position=True)
+    svc, cam, rec = _brief_camera(tmp_path, face_scan_interval_until_face=0.0)
+    record = AsyncMock()
+    monkeypatch.setattr(svc, "_record_activity", record)
+    # The person on the right keeps fast scans active while the left face changes pose.
+    for index in range(6):
+        rec.faces = [faces[index % 2]]
+        await _scan_and_track(svc, cam, [LEFT_PERSON, RIGHT_PERSON], frame, index)
+    assert len(rec.calls) == 6
+    assert record.await_count == reports
+
+
 # The excluded person stands partly in front of the eligible one.
 NEAR_EXCLUDED = Detection("person", 0.90, (250, 180, 240, 700), (0.25, 0.18, 0.49, 0.88))
 NEAR_ELIGIBLE = Detection("person", 0.90, (420, 180, 200, 700), (0.42, 0.18, 0.62, 0.88))
@@ -1730,7 +1781,11 @@ async def test_aiport_face_scan_cadence_after_excluded_person(tmp_path, options,
     assert scanned == scans
 
 
-async def test_aiport_fast_face_scan_uses_wake_decision_of_current_frame(tmp_path):
+@pytest.mark.parametrize(
+    ("positions", "timing"),
+    [((0.45,), {}), ((0.45, 0.45, 0.46), {"wall_ms": 2_100, "stream_ms": 1_100})],
+)
+async def test_aiport_fast_face_scan_uses_wake_decision_of_current_frame(tmp_path, positions, timing):
     frame = _jpeg()
 
     def person(x: float) -> Detection:
@@ -1741,13 +1796,13 @@ async def test_aiport_fast_face_scan_uses_wake_decision_of_current_frame(tmp_pat
     cam.tracker.seed_baseline([person(0.45)], wall_ms=500)
 
     # A parked person, or one swaying in place, stays on the normal interval.
-    for index, x in enumerate((0.45, 0.45, 0.46)):
+    for index, x in enumerate(positions):
         assert await _scan_and_track(svc, cam, [person(x)], frame, index) == []
     assert len(rec.calls) == 1
 
     # The frame that wakes the track is scanned, so a one-frame glance is in the enter payload.
     rec.faces = [face]
-    (enter,) = await _scan_and_track(svc, cam, [person(0.52)], frame, 3, wall_ms=2_100, stream_ms=1_100)
+    (enter,) = await _scan_and_track(svc, cam, [person(0.52)], frame, len(positions), **timing)
     assert enter["edgeType"] == "enter"
     assert _face_coords([enter]) == [list(face.box_1000())]
 

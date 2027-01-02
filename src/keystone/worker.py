@@ -1082,8 +1082,8 @@ def _meta_observations(body: dict[str, Any]) -> list[TrackObservation]:
     ]
 
 
-def caption_detections(body: dict[str, Any]) -> list[tuple[int, str, float]]:
-    """(ts, kind, confidence) of Protect's detections, for choosing caption frames.
+def caption_detections(body: dict[str, Any]) -> tuple[list[tuple[int, str, float]], bool]:
+    """Return caption detections and whether a restamped ROI was suppressed.
 
     For AI Port events Protect repeats the thumbnail detections in roiMeta, stamped with the key moment
     near the end of the event. The subject may have left by then, so at a key moment where Protect
@@ -1122,7 +1122,7 @@ def caption_detections(body: dict[str, Any]) -> list[tuple[int, str, float]]:
         if ts not in restamped
         or (tracker in thumb_trackers and not _is_repeated(tracker, ts, coord, conf))
     )
-    return detections
+    return detections, bool(restamped)
 
 
 def caption_evidence(body: dict[str, Any], timestamps: Sequence[int], max_side: int) -> CaptionEvidence:
@@ -4679,7 +4679,12 @@ class WorkerService:
         trigger_objects = extract_trigger_objects(body)
         protect_types = event_detection_types(body).union(trigger_objects)
         sample_detections = self.vision.enabled and self._caption_skip_reason(camera_id, protect_types) is None
-        detections = caption_detections(body)
+        detections, suppressed = caption_detections(body)
+        # A single detection time falls back to bracketing key moments, which may all be late.
+        if suppressed and sample_detections and max_frames > 1 and len(moments) > 1:
+            times = {ts for ts, _, _ in detections if start_ms <= ts <= end_ms}
+            if len(times) == 1:
+                moments = list(times)
         moments, window = resolve_caption_moments(
             moments, [(ts, conf) for ts, _, conf in detections],
             start_ms, end_ms, self.config.caption_window_ms,

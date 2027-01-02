@@ -614,6 +614,30 @@ async def test_describe_image_splits_protect_identity_labels(worker, with_person
 
 
 @pytest.mark.parametrize(
+    ("max_frames", "copied", "expected"),
+    [(2, True, 1.0), (3, True, 1.0), (1, True, 11.0), (2, False, 8.0)],
+)
+async def test_caption_keeps_sole_sighting_after_roi_suppression(
+    worker, long_recognize_event, max_frames, copied, expected,
+):
+    worker.config.vision.max_frames = max_frames
+    worker.config.caption_window_ms = 15_000
+    body = long_recognize_event
+    body["end"] = EXPORT_START + 12_000
+    body["reqUrl"] = f"{EXPORT_PATH}?camera=cam&start={EXPORT_START}&end={body['end']}&format=ubv"
+    body["keyMoments"] = [EXPORT_START + 8000, EXPORT_START + 11_000]
+    body["thumbnailMeta"] = [object_meta(1, EXPORT_START + 1000, "person")]
+    body["roiMeta"] = [object_meta(1, EXPORT_START + 11_000, "person")] if copied else []
+    worker._extract_frame.return_value = b"frame"
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    assert expected in worker.vision.describe.await_args.kwargs["frame_offsets_s"]
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["keyMomentsTags"][0]["keyMomentMs"] == EXPORT_START + 8000
+
+
+@pytest.mark.parametrize(
     ("key_moment", "thumbnails", "rois", "max_frames", "offsets"),
     [
         # AI Port: roiMeta repeats the thumbnail boxes at the key moment, after the people have left.

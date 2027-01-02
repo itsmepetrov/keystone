@@ -613,6 +613,44 @@ async def test_describe_image_splits_protect_identity_labels(worker, with_person
     assert kwargs["vehicles"] == ["14T734 (vehicle identified by UniFi Protect license plate)"]
 
 
+@pytest.mark.parametrize(
+    ("thumbnails", "rois", "max_frames", "offsets"),
+    [
+        # AI Port: roiMeta repeats the thumbnail boxes at the key moment, after the people have left.
+        ([(1, 4000, 200), (2, 9000, 300)], [(1, 28_000, 200), (2, 28_000, 300)], 1, [9.0]),
+        ([(1, 4000, 200), (2, 9000, 300)], [(1, 28_000, 200), (2, 28_000, 300)], 3, [4.0, 9.0]),
+        # A track without a thumbnail has the same wrong time.
+        ([(1, 9000, 200)], [(1, 28_000, 200), (3, 28_000, 400)], 1, [9.0]),
+        # A box or confidence of its own, or the thumbnail's own time, means a real detection.
+        ([(1, 9000, 200)], [(1, 28_000, 500)], 1, [28.0]),
+        ([(1, 9000, 200)], [(1, 28_000, 200, 0.9)], 1, [28.0]),
+        ([(1, 28_000, 200)], [(1, 28_000, 200)], 1, [28.0]),
+        ([], [(1, 28_000, 200)], 1, [28.0]),
+    ],
+)
+async def test_caption_ignores_thumbnail_boxes_repeated_at_the_key_moment(
+    worker, long_recognize_event, thumbnails, rois, max_frames, offsets,
+):
+    def meta(tracker, ms, x, confidence=None):
+        item = object_meta(tracker, EXPORT_START + ms, "person", confidence or 0.5 + tracker / 10)
+        item["roi"]["coord"] = [x, 100, 300, 400]
+        return item
+
+    worker.config.vision.max_frames = max_frames
+    worker.config.caption_window_ms = 30_000
+    body = long_recognize_event
+    body["keyMoments"] = [EXPORT_START + 28_000]
+    body["thumbnailMeta"] = [meta(*item) for item in thumbnails]
+    body["roiMeta"] = [meta(*item) for item in rois]
+    frame = BytesIO()
+    Image.new("RGB", (100, 100), "blue").save(frame, format="JPEG")
+    worker._extract_frame.return_value = frame.getvalue()
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    assert worker.vision.describe.await_args.kwargs["frame_offsets_s"] == offsets
+
+
 @pytest.mark.parametrize("max_frames", [1, 3])
 async def test_recognize_out_of_window_object_does_not_inherit_caption_attributes(
     worker, long_recognize_event, max_frames,

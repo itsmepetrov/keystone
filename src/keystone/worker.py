@@ -1082,6 +1082,26 @@ def _meta_observations(body: dict[str, Any]) -> list[TrackObservation]:
     ]
 
 
+def caption_detections(body: dict[str, Any]) -> list[tuple[int, str | None, float]]:
+    """(ts, kind, confidence) of Protect's detections, for choosing caption frames.
+
+    For AI Port events Protect repeats the thumbnail detections in roiMeta, stamped with the key moment
+    near the end of the event. The subject may have left by then, so skip roiMeta entries from that time.
+    """
+    thumbnails = extract_meta_regions(body.get("thumbnailMeta"))
+    rois = extract_meta_regions(body.get("roiMeta"))
+    seen_at = {(tracker, tuple(coord), conf): ts for tracker, ts, coord, _kind, conf in thumbnails}
+    restamped = {
+        ts for tracker, ts, coord, _kind, conf in rois if seen_at.get((tracker, tuple(coord), conf), ts) != ts
+    }
+    return [
+        (ts, _meta_object_kind(source, kind), conf)
+        for source, regions in (("thumbnailMeta", thumbnails), ("roiMeta", rois))
+        for _tracker, ts, _coord, kind, conf in regions
+        if source == "thumbnailMeta" or ts not in restamped
+    ]
+
+
 def caption_evidence(body: dict[str, Any], timestamps: Sequence[int], max_side: int) -> CaptionEvidence:
     """Pick up to two exact-time crops from Protect's detector metadata."""
     return select_caption_evidence(_meta_observations(body), timestamps, max_side)
@@ -4636,11 +4656,7 @@ class WorkerService:
         trigger_objects = extract_trigger_objects(body)
         protect_types = event_detection_types(body).union(trigger_objects)
         sample_detections = self.vision.enabled and self._caption_skip_reason(camera_id, protect_types) is None
-        detections = [
-            (ts, _meta_object_kind(source, kind), conf)
-            for source in ("thumbnailMeta", "roiMeta")
-            for _tr, ts, _coord, kind, conf in extract_meta_regions(body.get(source))
-        ]
+        detections = caption_detections(body)
         moments, window = resolve_caption_moments(
             moments, [(ts, conf) for ts, _, conf in detections],
             start_ms, end_ms, self.config.caption_window_ms,

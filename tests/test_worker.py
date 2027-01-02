@@ -614,11 +614,28 @@ async def test_describe_image_splits_protect_identity_labels(worker, with_person
 
 
 @pytest.mark.parametrize(
-    ("max_frames", "copied", "expected"),
-    [(2, True, 1.0), (3, True, 1.0), (1, True, 11.0), (2, False, 8.0)],
+    ("max_frames", "copied", "thumbnails", "expected"),
+    [
+        # Single sighting with two late key moments anchors to the sighting for 1..3 frames.
+        (1, True, [(1, 1000, 0.9)], [1.0]),
+        (2, True, [(1, 1000, 0.9)], [1.0, 2.0]),
+        (3, True, [(1, 1000, 0.9)], [0.2, 1.0, 2.2]),
+        # Without ROI suppression, multiple key moments keep their existing selection.
+        (1, False, [(1, 1000, 0.9)], [11.0]),
+        (2, False, [(1, 1000, 0.9)], [8.0, 11.0]),
+        # Single-frame captions pick the strongest retained sighting when all key moments drifted.
+        (1, True, [(1, 1000, 0.6), (2, 3000, 0.9)], [3.0]),
+        # A key moment within the 2 s drift limit of a retained sighting is kept.
+        (1, True, [(1, 7000, 0.9)], [8.0]),
+        (1, True, [(1, 10_000, 0.9)], [11.0]),
+        # A short burst (< 250 ms) that produces no sampled frames still anchors near the sightings.
+        (3, True, [(1, 1000, 0.8), (2, 1100, 0.9)], [0.2, 1.1, 2.2]),
+        # A burst at or above the 250 ms gap keeps multi-frame detection sampling.
+        (3, True, [(1, 1000, 0.8), (2, 1250, 0.9)], [1.0, 1.25]),
+    ],
 )
-async def test_caption_keeps_sole_sighting_after_roi_suppression(
-    worker, long_recognize_event, max_frames, copied, expected,
+async def test_caption_anchors_after_roi_suppression_with_multiple_key_moments(
+    worker, long_recognize_event, max_frames, copied, thumbnails, expected,
 ):
     worker.config.vision.max_frames = max_frames
     worker.config.caption_window_ms = 15_000
@@ -626,13 +643,18 @@ async def test_caption_keeps_sole_sighting_after_roi_suppression(
     body["end"] = EXPORT_START + 12_000
     body["reqUrl"] = f"{EXPORT_PATH}?camera=cam&start={EXPORT_START}&end={body['end']}&format=ubv"
     body["keyMoments"] = [EXPORT_START + 8000, EXPORT_START + 11_000]
-    body["thumbnailMeta"] = [object_meta(1, EXPORT_START + 1000, "person")]
-    body["roiMeta"] = [object_meta(1, EXPORT_START + 11_000, "person")] if copied else []
-    worker._extract_frame.return_value = b"frame"
+    body["thumbnailMeta"] = [
+        object_meta(tracker, EXPORT_START + ms, "person", conf) for tracker, ms, conf in thumbnails
+    ]
+    body["roiMeta"] = (
+        [object_meta(tracker, EXPORT_START + 11_000, "person", conf) for tracker, _, conf in thumbnails]
+        if copied
+        else []
+    )
 
     await execute(worker, "recognizeKeyFrames", body)
 
-    assert expected in worker.vision.describe.await_args.kwargs["frame_offsets_s"]
+    assert worker.vision.describe.await_args.kwargs["frame_offsets_s"] == expected
     payload = worker._post_ram_callback.await_args.args[1]
     assert payload["keyMomentsTags"][0]["keyMomentMs"] == EXPORT_START + 8000
 

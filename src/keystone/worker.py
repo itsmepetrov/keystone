@@ -1822,6 +1822,7 @@ def resolve_caption_moments(
     *,
     max_drift_ms: int = 2000,
     max_frames: int = 3,
+    drop_drifted: bool = False,
 ) -> tuple[list[int], tuple[int, int] | None]:
     """Resolve key-moment anchors and a bounded primary export.
 
@@ -1832,9 +1833,11 @@ def resolve_caption_moments(
     eff_moments = eff_moments or [(start_ms + end_ms) // 2]
     valid = [(ts, conf) for ts, conf in thumb_regions if start_ms <= ts <= end_ms]
     best_ts = max(valid, key=lambda item: (item[1], -item[0]))[0] if valid else None
-    if best_ts is not None and len(eff_moments) == 1:
-        if min(abs(eff_moments[0] - ts) for ts, _ in valid) > max_drift_ms:
-            eff_moments = [best_ts]
+    if best_ts is not None and (len(eff_moments) == 1 or drop_drifted):
+        eff_moments = [
+            m for m in eff_moments
+            if any(abs(m - ts) <= max_drift_ms for ts, _ in valid)
+        ] or [best_ts]
 
     caption_window_ms = max(1, caption_window_ms)
     if end_ms - start_ms <= caption_window_ms:
@@ -4680,15 +4683,11 @@ class WorkerService:
         protect_types = event_detection_types(body).union(trigger_objects)
         sample_detections = self.vision.enabled and self._caption_skip_reason(camera_id, protect_types) is None
         detections, suppressed = caption_detections(body)
-        # A single detection time falls back to bracketing key moments, which may all be late.
-        if suppressed and sample_detections and max_frames > 1 and len(moments) > 1:
-            times = {ts for ts, _, _ in detections if start_ms <= ts <= end_ms}
-            if len(times) == 1:
-                moments = list(times)
         moments, window = resolve_caption_moments(
             moments, [(ts, conf) for ts, _, conf in detections],
             start_ms, end_ms, self.config.caption_window_ms,
             max_frames=max_frames if sample_detections else 1,
+            drop_drifted=suppressed and sample_detections,
         )
         is_export = urlsplit(base_media_url).path == _VIDEO_EXPORT_PATH
         if not is_export:
